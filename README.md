@@ -2,19 +2,6 @@
 
 Persistent NPCs for Pumpkin with mannequin skins, 16-color glow outlines, click actions, an equipment chest GUI, and optional SimpleHolograms IPC integration.
 
-## Installation
-
-Built for Pumpkin **0.3.0** (plugin API v0.2, WASIp3). Put `simple_npc.wasm` in the server's `plugins` directory and restart.
-
-The plugin requires `fs.read.data`, `fs.write.data`, and `http.outbound` (for Mojang and MineSkin skin lookups). On a headless server, approve them in `pumpkin.toml`:
-
-```toml
-[plugins.overrides.SimpleNPC]
-allowed_permissions = ["fs.read.data", "fs.write.data", "http.outbound"]
-```
-
-SimpleHolograms is optional at runtime and enables multi-line resizable holograms over IPC when installed. Without it, NPCs fall back to single-line custom names.
-
 ## Commands
 
 Root command: `/npc` (alias `/snpc`).
