@@ -422,6 +422,13 @@ impl NpcData {
             .and_then(parse_glow_color)
             .unwrap_or(NamedColor::White)
     }
+
+    pub fn parsed_glow_color_at(&self, step: usize) -> NamedColor {
+        if let Some(stops) = self.glow_color.as_deref().and_then(parse_glow_gradient) {
+            return stops[step % stops.len()];
+        }
+        self.parsed_glow_color()
+    }
 }
 
 pub fn normalize_entity_type_name(raw: &str) -> String {
@@ -464,6 +471,35 @@ pub fn parse_glow_color(raw: &str) -> Option<NamedColor> {
         "white" => Some(NamedColor::White),
         _ => None,
     }
+}
+
+pub const RAINBOW_GLOW_COLORS: &[NamedColor] = &[
+    NamedColor::Red,
+    NamedColor::Gold,
+    NamedColor::Yellow,
+    NamedColor::Green,
+    NamedColor::Aqua,
+    NamedColor::Blue,
+    NamedColor::LightPurple,
+];
+
+/// Parses an animated glow sequence (`"rainbow"` or `"gradient:<c1>:<c2>[:...]"`).
+pub fn parse_glow_gradient(raw: &str) -> Option<Vec<NamedColor>> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower == "rainbow" {
+        return Some(RAINBOW_GLOW_COLORS.to_vec());
+    }
+    let rest = lower.strip_prefix("gradient:")?;
+    let mut stops = Vec::new();
+    for part in rest.split(':') {
+        let color = parse_glow_color(part)?;
+        stops.push(color);
+    }
+    if stops.len() >= 2 { Some(stops) } else { None }
+}
+
+pub fn is_valid_glow_spec(raw: &str) -> bool {
+    parse_glow_color(raw).is_some() || parse_glow_gradient(raw).is_some()
 }
 
 pub const GLOW_COLORS: &[&str] = &[
@@ -702,6 +738,20 @@ mod tests {
             parse_glow_color("dark-purple"),
             Some(NamedColor::DarkPurple)
         ));
+        assert_eq!(
+            parse_glow_gradient("rainbow").map(|v| v.len()),
+            Some(RAINBOW_GLOW_COLORS.len())
+        );
+        assert!(matches!(
+            parse_glow_gradient("gradient:red:aqua:gold").as_deref(),
+            Some(&[NamedColor::Red, NamedColor::Aqua, NamedColor::Gold])
+        ));
+        assert!(parse_glow_gradient("gradient:red").is_none());
+        assert!(parse_glow_gradient("gradient:red:invalid").is_none());
+        assert!(is_valid_glow_spec("rainbow"));
+        assert!(is_valid_glow_spec("gradient:red:gold"));
+        assert!(is_valid_glow_spec("aqua"));
+        assert!(!is_valid_glow_spec("not_a_color"));
     }
 
     #[test]

@@ -170,6 +170,8 @@ pub struct State {
     pub dirty: bool,
     pub has_holograms: bool,
     pub ticks_since_reconcile: u64,
+    pub glow_tick_acc: u64,
+    pub glow_step: usize,
     pub rng_state: u64,
 }
 
@@ -195,6 +197,8 @@ impl State {
             dirty: false,
             has_holograms: false,
             ticks_since_reconcile: 0,
+            glow_tick_acc: 0,
+            glow_step: 0,
             rng_state: seed.max(1),
         }
     }
@@ -378,7 +382,8 @@ fn sync_glow_team(world: &World, npc: &NpcData, entity: &Entity) {
     }
 
     if npc.glowing {
-        let color = npc.parsed_glow_color();
+        let step = with_state(|s| s.glow_step);
+        let color = npc.parsed_glow_color_at(step);
         let settings = TeamSettingsBuilder::new()
             .display_name(TextComponent::text(&npc.id))
             .color(color)
@@ -888,45 +893,104 @@ pub async fn tick_look_at(server: &Server) {
         }
     }
 
-    let (default_dist, mannequins, look_candidates, push_candidates) = with_state(|s| {
-        let default_dist = s.config.look_distance;
-        let mannequins: Vec<(NpcData, i32)> = s
-            .npcs
-            .iter()
-            .filter(|(_, npc)| npc.is_mannequin() || npc.scale.is_some())
-            .filter_map(|(k, npc)| s.entities.get(k).map(|e| (npc.clone(), e.get_id() as i32)))
-            .collect();
-        let look_candidates: Vec<(NpcData, i32, f64, f32, f32)> = s
-            .npcs
-            .iter()
-            .filter(|(_, npc)| npc.look_at_player)
-            .filter_map(|(k, npc)| {
-                let ent = s.entities.get(k)?;
-                Some((
-                    npc.clone(),
-                    ent.get_id() as i32,
-                    f64::from(ent.get_eye_height()) * npc.effective_scale(),
-                    ent.get_yaw(),
-                    ent.get_pitch(),
-                ))
-            })
-            .collect();
-        let push_candidates: Vec<NpcData> = s
-            .npcs
-            .iter()
-            .filter(|(k, npc)| npc.push_back && s.entities.contains_key(*k))
-            .map(|(_, npc)| npc.clone())
-            .collect();
-        (default_dist, mannequins, look_candidates, push_candidates)
-    });
+    let (default_dist, tick_step, mannequins, look_candidates, push_candidates, glow_candidates) =
+        with_state(|s| {
+            let default_dist = s.config.look_distance;
+            let tick_step = s.config.look_interval_ticks.max(1);
+            let mannequins: Vec<(NpcData, i32)> = s
+                .npcs
+                .iter()
+                .filter(|(_, npc)| npc.is_mannequin() || npc.scale.is_some())
+                .filter_map(|(k, npc)| s.entities.get(k).map(|e| (npc.clone(), e.get_id() as i32)))
+                .collect();
+            let look_candidates: Vec<(NpcData, i32, f64, f32, f32)> = s
+                .npcs
+                .iter()
+                .filter(|(_, npc)| npc.look_at_player)
+                .filter_map(|(k, npc)| {
+                    let ent = s.entities.get(k)?;
+                    Some((
+                        npc.clone(),
+                        ent.get_id() as i32,
+                        f64::from(ent.get_eye_height()) * npc.effective_scale(),
+                        ent.get_yaw(),
+                        ent.get_pitch(),
+                    ))
+                })
+                .collect();
+            let push_candidates: Vec<NpcData> = s
+                .npcs
+                .iter()
+                .filter(|(k, npc)| npc.push_back && s.entities.contains_key(*k))
+                .map(|(_, npc)| npc.clone())
+                .collect();
+            let glow_candidates: Vec<NpcData> = s
+                .npcs
+                .iter()
+                .filter(|(k, npc)| {
+                    npc.glowing
+                        && s.entities.contains_key(*k)
+                        && npc
+                            .glow_color
+                            .as_deref()
+                            .and_then(crate::data::parse_glow_gradient)
+                            .is_some()
+                })
+                .map(|(_, npc)| npc.clone())
+                .collect();
+            (
+                default_dist,
+                tick_step,
+                mannequins,
+                look_candidates,
+                push_candidates,
+                glow_candidates,
+            )
+        });
 
-    if mannequins.is_empty() && look_candidates.is_empty() && push_candidates.is_empty() {
+    if mannequins.is_empty()
+        && look_candidates.is_empty()
+        && push_candidates.is_empty()
+        && glow_candidates.is_empty()
+    {
         return;
     }
 
     let players = server.get_all_players();
     if players.is_empty() {
         return;
+    }
+
+    // Advance animated gradient/rainbow glow colors every 10 ticks (~0.5s).
+    if !glow_candidates.is_empty() {
+        let next_step = with_state(|s| {
+            s.glow_tick_acc += tick_step;
+            if s.glow_tick_acc >= 10 {
+                s.glow_tick_acc %= 10;
+                s.glow_step = s.glow_step.wrapping_add(1);
+                Some(s.glow_step)
+            } else {
+                None
+            }
+        });
+        if let Some(step) = next_step {
+            for npc in &glow_candidates {
+                if let Some(world) = resolve_world(server, &npc.location) {
+                    let key = State::key(&npc.id);
+                    let team_name = team_name_for(&key);
+                    let scoreboard = world.get_scoreboard();
+                    if scoreboard.get_team(&team_name).is_some() {
+                        let settings = TeamSettingsBuilder::new()
+                            .display_name(TextComponent::text(&npc.id))
+                            .color(npc.parsed_glow_color_at(step))
+                            .collision_rule(CollisionRule::Never)
+                            .nametag_visibility(NametagVisibility::Always)
+                            .build();
+                        scoreboard.update_team(&team_name, settings);
+                    }
+                }
+            }
+        }
     }
 
     struct PlayerSnapshot {

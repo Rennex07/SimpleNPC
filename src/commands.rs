@@ -13,8 +13,9 @@ use pumpkin_plugin_api::{ItemStack, Player, Screen, Server};
 use crate::data::{
     ACTION_KINDS, ACTION_TRIGGERS, ALL_SKIN_LAYERS, ActionKind, ActionTrigger, BILLBOARD_MODES,
     COMMON_ENTITY_TYPES, DEFAULT_PUSH_STRENGTH, EquipSlot, GLOW_COLORS, Location, MAX_ENTITY_SCALE,
-    MIN_ENTITY_SCALE, NpcAction, NpcData, POSES, SKIN_LAYERS, SkinData, normalize_entity_type_name,
-    parse_entity_type, parse_glow_color, parse_host_port, parse_pose, parse_skin_layer_bit,
+    MIN_ENTITY_SCALE, NpcAction, NpcData, POSES, SKIN_LAYERS, SkinData, is_valid_glow_spec,
+    normalize_entity_type_name, parse_entity_type, parse_host_port, parse_pose,
+    parse_skin_layer_bit,
 };
 use crate::runtime::{self, State};
 use crate::{PLUGIN_NAME, http, text, yaml};
@@ -222,7 +223,14 @@ impl CommandSuggestionHandler for Suggest {
                 opts
             }
             Self::GlowColor => {
-                let mut opts = vec!["on".to_string(), "off".to_string()];
+                let mut opts = vec![
+                    "on".to_string(),
+                    "off".to_string(),
+                    "rainbow".to_string(),
+                    "gradient:red:gold:yellow".to_string(),
+                    "gradient:aqua:blue:dark_purple".to_string(),
+                    "gradient:green:aqua:white".to_string(),
+                ];
                 opts.extend(GLOW_COLORS.iter().map(|s| (*s).to_string()));
                 opts
             }
@@ -1218,8 +1226,8 @@ fn show_help(sender: &CommandSender, page: HelpPage) {
                     HelpCmd::with_note(
                         "glow",
                         "/npc edit glow ",
-                        "/npc edit glow aqua",
-                        "on | off | <color>",
+                        "/npc edit glow rainbow",
+                        "on | off | <color> | rainbow | gradient:<c1>:<c2>",
                     ),
                 ],
                 "Pose or glow outline",
@@ -1341,13 +1349,14 @@ fn show_help(sender: &CommandSender, page: HelpPage) {
                 "/npc edit pose sitting",
                 Some("standing, crouching, sleeping, swimming, fall_flying, sitting"),
             );
-            help_line(
+            help_line_note(
                 sender,
                 COL,
                 "glow [on|off|color]",
-                "Glow outline color",
+                "Glow or gradient glow",
                 "/npc edit glow ",
-                "/npc edit glow gold",
+                "/npc edit glow gradient:red:gold",
+                Some("16 colors, rainbow, or gradient:<c1>:<c2>[:...]"),
             );
             help_line_note(
                 sender,
@@ -2458,11 +2467,11 @@ async fn cmd_edit_glow(
     if arg == "on" || arg == "true" {
         return cmd_edit_glow_toggle(sender, server, true).await;
     }
-    if parse_glow_color(&arg).is_none() {
+    if !is_valid_glow_spec(&arg) {
         err(
             sender,
             &format!(
-                "Unknown glow color '{arg}'. Valid: {}",
+                "Unknown glow spec '{arg}'. Valid: {}, rainbow, gradient:<c1>:<c2>[:...]",
                 GLOW_COLORS.join(", ")
             ),
         );
