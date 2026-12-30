@@ -12,9 +12,9 @@ use pumpkin_plugin_api::{ItemStack, Player, Screen, Server};
 
 use crate::data::{
     ACTION_KINDS, ACTION_TRIGGERS, ALL_SKIN_LAYERS, ActionKind, ActionTrigger, BILLBOARD_MODES,
-    COMMON_ENTITY_TYPES, DEFAULT_PUSH_STRENGTH, EquipSlot, GLOW_COLORS, Location, NpcAction,
-    NpcData, POSES, SKIN_LAYERS, SkinData, normalize_entity_type_name, parse_entity_type,
-    parse_glow_color, parse_host_port, parse_pose, parse_skin_layer_bit,
+    COMMON_ENTITY_TYPES, DEFAULT_PUSH_STRENGTH, EquipSlot, GLOW_COLORS, Location, MAX_ENTITY_SCALE,
+    MIN_ENTITY_SCALE, NpcAction, NpcData, POSES, SKIN_LAYERS, SkinData, normalize_entity_type_name,
+    parse_entity_type, parse_glow_color, parse_host_port, parse_pose, parse_skin_layer_bit,
 };
 use crate::runtime::{self, State};
 use crate::{PLUGIN_NAME, http, text, yaml};
@@ -128,6 +128,7 @@ enum Suggest {
     PushStrength,
     LineNumber { include_next: bool },
     ActionNumber,
+    EntityScale,
     Scale,
     Offset,
     Background,
@@ -247,6 +248,10 @@ impl CommandSuggestionHandler for Suggest {
                 });
                 (1..=count).map(|i| i.to_string()).collect()
             }
+            Self::EntityScale => ["default", "0.5", "0.75", "1.0", "1.5", "2.0", "3.0"]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
             Self::Scale => ["0.5", "0.75", "1.0", "1.25", "1.5", "2.0"]
                 .iter()
                 .map(|s| (*s).to_string())
@@ -309,6 +314,8 @@ enum Handler {
     Reload,
     EditMoveHere,
     EditType,
+    EditScale,
+    EditScaleDefault,
     EditRename,
     EditRenameOff,
     EditSkinSet,
@@ -378,6 +385,8 @@ impl CommandHandler for Handler {
             Self::Reload => cmd_reload(sender, server).await,
             Self::EditMoveHere => cmd_edit_move_here(sender, server).await,
             Self::EditType => cmd_edit_type(sender, server, args).await,
+            Self::EditScale => cmd_edit_scale(sender, server, args).await,
+            Self::EditScaleDefault => cmd_edit_scale_default(sender, server).await,
             Self::EditRename => cmd_edit_rename(sender, server, args).await,
             Self::EditRenameOff => cmd_edit_rename_off(sender, server).await,
             Self::EditSkinSet => cmd_edit_skin_set(sender, server, args).await,
@@ -595,6 +604,15 @@ fn build_edit_node() -> CommandNode {
                     .suggest(Suggest::EntityType)
                     .execute(Handler::EditType),
             ),
+        )
+        .then(
+            CommandNode::literal("scale")
+                .then(CommandNode::literal("default").execute(Handler::EditScaleDefault))
+                .then(
+                    word_arg("value")
+                        .suggest(Suggest::EntityScale)
+                        .execute(Handler::EditScale),
+                ),
         )
         .then(
             CommandNode::literal("rename")
@@ -1299,13 +1317,20 @@ fn show_help(sender: &CommandSender, page: HelpPage) {
                 ],
                 "Reset or raw texture",
             );
-            help_line(
+            help_multi_line(
                 sender,
                 COL,
-                "type <entity>",
-                "Change entity type",
-                "/npc edit type ",
-                "/npc edit type villager",
+                "",
+                &[
+                    HelpCmd::new("type", "/npc edit type ", "/npc edit type villager"),
+                    HelpCmd::with_note(
+                        "scale",
+                        "/npc edit scale ",
+                        "/npc edit scale 1.5",
+                        "Entity scale (0.0625–16, or default); hologram follows",
+                    ),
+                ],
+                "Entity type or scale",
             );
             help_line_note(
                 sender,
@@ -1716,7 +1741,14 @@ async fn cmd_info(
         sender,
         &format!("&8&m      &r &6&lNPC: &e{} &8&m      ", npc.id),
     );
-    send(sender, &format!(" &7Type: &f{}", npc.entity_type));
+    send(
+        sender,
+        &format!(
+            " &7Type: &f{} &8| &7Scale: &f{}x",
+            npc.entity_type,
+            yaml::fmt_f64(npc.effective_scale())
+        ),
+    );
     send(
         sender,
         &format!(
@@ -1955,6 +1987,75 @@ async fn cmd_edit_type(
     ok(
         sender,
         &format!("Changed type of '&e{}&f' to &e{normalized}&f.", npc.id),
+    );
+    Ok(0)
+}
+
+async fn cmd_edit_scale_default(
+    sender: &CommandSender,
+    server: &Server,
+) -> pumpkin_plugin_api::Result<i32, CommandError> {
+    if !permitted(sender, "npc.edit").await {
+        err(sender, "You don't have permission.");
+        return Ok(0);
+    }
+    let Some(selected) = require_selected_npc(sender) else {
+        return Ok(0);
+    };
+    let Some(npc) = update_npc(&selected.id, |npc| npc.scale = None) else {
+        return Ok(0);
+    };
+    let _ = runtime::sync_npc(server, &npc).await;
+    runtime::save_npcs_to_disk();
+    ok(
+        sender,
+        &format!("Reset entity scale of '&e{}&f' to default (1.0x).", npc.id),
+    );
+    Ok(0)
+}
+
+async fn cmd_edit_scale(
+    sender: &CommandSender,
+    server: &Server,
+    args: &ConsumedArgs,
+) -> pumpkin_plugin_api::Result<i32, CommandError> {
+    if !permitted(sender, "npc.edit").await {
+        err(sender, "You don't have permission.");
+        return Ok(0);
+    }
+    let Some(raw) = arg_str(args, "value") else {
+        err(sender, "Usage: /npc edit scale <0.0625..16|default>");
+        return Ok(0);
+    };
+    if raw.eq_ignore_ascii_case("default") || raw.eq_ignore_ascii_case("reset") {
+        return cmd_edit_scale_default(sender, server).await;
+    }
+    let Ok(scale) = raw.parse::<f64>() else {
+        err(
+            sender,
+            "Scale must be a number between 0.0625 and 16, or 'default'.",
+        );
+        return Ok(0);
+    };
+    if !scale.is_finite() || !(MIN_ENTITY_SCALE..=MAX_ENTITY_SCALE).contains(&scale) {
+        err(sender, "Scale must be between 0.0625 and 16.");
+        return Ok(0);
+    }
+    let Some(selected) = require_selected_npc(sender) else {
+        return Ok(0);
+    };
+    let Some(npc) = update_npc(&selected.id, |npc| npc.scale = Some(scale)) else {
+        return Ok(0);
+    };
+    let _ = runtime::sync_npc(server, &npc).await;
+    runtime::save_npcs_to_disk();
+    ok(
+        sender,
+        &format!(
+            "Set entity scale of '&e{}&f' to &e{}x&f.",
+            npc.id,
+            yaml::fmt_f64(scale)
+        ),
     );
     Ok(0)
 }

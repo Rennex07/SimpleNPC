@@ -20,7 +20,7 @@ Root command: `/npc` (alias `/snpc`).
 
 ### Editing (`/npc edit`)
 
-- **Appearance**: `type <entity>`, `rename <name...|off>`, `skin set <username|random>`, `skin clear`, `skin raw <value> [signature]`, `skin layer <part> <on|off>`, `pose <pose>`, `glow <on|off|color>`, `equip [gui|clear|<slot> [clear]]`, `movehere`
+- **Appearance**: `type <entity>`, `scale <0.0625..16|default>`, `rename <name...|off>`, `skin set <username|random>`, `skin clear`, `skin raw <value> [signature]`, `skin layer <part> <on|off>`, `pose <pose>`, `glow <on|off|color>`, `equip [gui|clear|<slot> [clear]]`, `movehere`
 - **Lines**: `line add <text...>`, `line set <line#> <text...>`, `line remove <line#>`, `line clear`, `line scale <num>`, `line offset <num>`, `line billboard <mode>`, `line bg <color|transparent|default>`, `line shadow <on|off>`, `line seethrough <on|off>`
 - **Behavior**: `look <player [range]|still>`, `push <on [strength]|off>`, `action add <right|left|both> <console|player|player_op|message|transfer> <value...>`, `action <list|remove <#>|clear>`, `permission <node|clear>`, `cooldown <ms|default>`
 

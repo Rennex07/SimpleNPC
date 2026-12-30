@@ -478,29 +478,26 @@ pub async fn apply_entity_properties(world: &World, npc: &NpcData, entity: &Enti
     sync_glow_team(world, npc, entity);
 }
 
-/// Sends mannequin metadata packets (skin, layers, main hand, immovable, description) to one player.
+/// Sends client-side NPC packets (mannequin metadata + entity scale attribute) to one player.
 pub async fn send_mannequin_packets_to_player(player: &Player, npc: &NpcData, entity_id: i32) {
-    if !npc.is_mannequin() {
-        return;
+    if npc.is_mannequin() {
+        // Always hide vanilla's default "NPC" subtitle so SimpleNPC owns the nameplate/hologram.
+        packet::send_mannequin_metadata(
+            player,
+            entity_id,
+            &npc.skin,
+            npc.skin_layers,
+            npc.left_hand,
+            true,
+            true,
+        )
+        .await;
     }
-    // Always hide vanilla's default "NPC" subtitle so SimpleNPC owns the nameplate/hologram.
-    packet::send_mannequin_metadata(
-        player,
-        entity_id,
-        &npc.skin,
-        npc.skin_layers,
-        npc.left_hand,
-        true,
-        true,
-    )
-    .await;
+    packet::send_entity_scale(player, entity_id, npc.effective_scale()).await;
 }
 
-/// Broadcasts mannequin metadata packets to all online Java players in the same world.
+/// Broadcasts mannequin metadata and entity scale packets to all online Java players in the same world.
 pub async fn broadcast_mannequin_metadata(server: &Server, npc: &NpcData, entity_id: i32) {
-    if !npc.is_mannequin() {
-        return;
-    }
     for player in server.get_all_players() {
         let pworld = player.get_world();
         if pworld.get_id() == npc.location.world
@@ -538,7 +535,7 @@ pub async fn sync_all_to_player(server: &Server, player: &Player) {
                         .dimension
                         .as_deref()
                         .is_none_or(|d| d == pworld_dim);
-                if npc.is_mannequin() && same_world {
+                if (npc.is_mannequin() || npc.scale.is_some()) && same_world {
                     Some((npc.clone(), ent.get_id() as i32))
                 } else {
                     None
@@ -896,7 +893,7 @@ pub async fn tick_look_at(server: &Server) {
         let mannequins: Vec<(NpcData, i32)> = s
             .npcs
             .iter()
-            .filter(|(_, npc)| npc.is_mannequin())
+            .filter(|(_, npc)| npc.is_mannequin() || npc.scale.is_some())
             .filter_map(|(k, npc)| s.entities.get(k).map(|e| (npc.clone(), e.get_id() as i32)))
             .collect();
         let look_candidates: Vec<(NpcData, i32, f64, f32, f32)> = s
@@ -908,7 +905,7 @@ pub async fn tick_look_at(server: &Server) {
                 Some((
                     npc.clone(),
                     ent.get_id() as i32,
-                    f64::from(ent.get_eye_height()),
+                    f64::from(ent.get_eye_height()) * npc.effective_scale(),
                     ent.get_yaw(),
                     ent.get_pitch(),
                 ))

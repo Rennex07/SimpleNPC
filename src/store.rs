@@ -3,7 +3,10 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use crate::data::{ALL_SKIN_LAYERS, EquippedItem, Location, NpcAction, NpcData, SkinData};
+use crate::data::{
+    ALL_SKIN_LAYERS, EquippedItem, Location, MAX_ENTITY_SCALE, MIN_ENTITY_SCALE, NpcAction,
+    NpcData, SkinData,
+};
 use crate::yaml::{self, Value};
 
 pub const NPCS_FILE: &str = "npcs.yml";
@@ -171,6 +174,7 @@ pub fn load_npcs(path: &Path) -> LoadReport {
         if let Some(pose) = opt_str(map, "pose") {
             npc.pose = pose;
         }
+        npc.scale = parse_f64(map, "scale").map(|v| v.clamp(MIN_ENTITY_SCALE, MAX_ENTITY_SCALE));
         if let Some(skin_map) = map_get(map, "skin").and_then(Value::as_map) {
             npc.skin = SkinData {
                 name: opt_str(skin_map, "name"),
@@ -303,6 +307,9 @@ pub fn save_npcs(path: &Path, npcs: &[NpcData]) -> Result<(), String> {
         }
         if npc.pose != "standing" {
             fields.push(("pose".to_string(), s(&npc.pose)));
+        }
+        if let Some(scale) = npc.scale {
+            fields.push(("scale".to_string(), s(&yaml::fmt_f64(scale))));
         }
         if !npc.skin.is_empty() {
             let mut skin = Vec::new();
@@ -485,6 +492,7 @@ mod tests {
         npc.display_name = Some("&aGuide".to_string());
         npc.lines = vec!["&6Line 1".to_string(), "&7Line 2".to_string()];
         npc.pose = "crouching".to_string();
+        npc.scale = Some(1.5);
         npc.skin = SkinData::from_mc_preset("alex").expect("alex preset");
         npc.glowing = true;
         npc.glow_color = Some("aqua".to_string());

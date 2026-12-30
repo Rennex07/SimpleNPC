@@ -12,6 +12,10 @@ pub const ALL_SKIN_LAYERS: u8 = 0x7F;
 /// Default horizontal push strength when `push_back` is enabled without a custom value.
 pub const DEFAULT_PUSH_STRENGTH: f64 = 0.45;
 
+/// Vanilla `minecraft:scale` attribute bounds (`0.0625..=16.0`).
+pub const MIN_ENTITY_SCALE: f64 = 0.0625;
+pub const MAX_ENTITY_SCALE: f64 = 16.0;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Location {
     pub world: String,
@@ -343,6 +347,7 @@ pub struct NpcData {
     pub look_at_player: bool,
     pub look_distance: Option<f64>,
     pub pose: String,
+    pub scale: Option<f64>,
     pub skin: SkinData,
     pub skin_layers: u8,
     pub left_hand: bool,
@@ -377,6 +382,7 @@ impl NpcData {
             look_at_player: false,
             look_distance: None,
             pose: "standing".to_string(),
+            scale: None,
             skin: SkinData::default(),
             skin_layers: ALL_SKIN_LAYERS,
             left_hand: false,
@@ -394,6 +400,12 @@ impl NpcData {
 
     pub fn is_mannequin(&self) -> bool {
         self.entity_type == "mannequin"
+    }
+
+    pub fn effective_scale(&self) -> f64 {
+        self.scale
+            .unwrap_or(1.0)
+            .clamp(MIN_ENTITY_SCALE, MAX_ENTITY_SCALE)
     }
 
     pub fn parsed_entity_type(&self) -> Option<EntityType> {

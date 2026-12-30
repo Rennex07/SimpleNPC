@@ -8,11 +8,17 @@
 //!   - 18: `DATA_IMMOVABLE` (`BOOLEAN` = 8)
 //!   - 19: `DATA_DESCRIPTION` (`OPTIONAL_COMPONENT` = 6)
 
-use crate::data::SkinData;
+use crate::data::{MAX_ENTITY_SCALE, MIN_ENTITY_SCALE, SkinData};
 use pumpkin_plugin_api::{
     Player,
-    java_packets::{CHeadRot, CSetEntityMetadata, CUpdateEntityRot, ClientboundPacket},
+    java_packets::{
+        CHeadRot, CSetEntityMetadata, CUpdateAttributes, CUpdateEntityRot, ClientboundPacket,
+        Property,
+    },
 };
+
+/// Registry ID for `minecraft:scale` in Pumpkin `6f6321a` (`pumpkin-data/src/generated/attributes.rs`).
+const ATTR_SCALE_ID: i32 = 30;
 
 const DATA_PLAYER_MAIN_HAND: u8 = 15;
 const DATA_PLAYER_MODE_CUSTOMISATION: u8 = 16;
@@ -185,6 +191,23 @@ pub async fn send_mannequin_metadata(
     let packet = ClientboundPacket::CSetEntityMetadata(CSetEntityMetadata {
         entity_id,
         metadata,
+    });
+    java.send_packet(packet).await;
+}
+
+/// Sends a `minecraft:scale` entity attribute update (`CUpdateAttributes`) to a Java player.
+pub async fn send_entity_scale(player: &Player, entity_id: i32, scale: f64) {
+    let Some(java) = player.as_java() else {
+        return;
+    };
+    let clamped = scale.clamp(MIN_ENTITY_SCALE, MAX_ENTITY_SCALE);
+    let packet = ClientboundPacket::CUpdateAttributes(CUpdateAttributes {
+        entity_id,
+        properties: vec![Property {
+            id: ATTR_SCALE_ID,
+            value: clamped,
+            modifiers: Vec::new(),
+        }],
     });
     java.send_packet(packet).await;
 }

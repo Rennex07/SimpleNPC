@@ -15,7 +15,8 @@ pub fn hologram_name(npc_id: &str) -> String {
 }
 
 /// Computes the vertical offset above the NPC's feet for its linked hologram.
-/// An explicit `npc.hologram_offset` wins; otherwise the default offset adjusts for pose height.
+/// An explicit `npc.hologram_offset` wins; otherwise the default offset adjusts for pose height
+/// and scales proportionally with the NPC's entity scale.
 pub fn effective_height_offset(npc: &NpcData, default_height_offset: f64) -> f64 {
     if let Some(override_offset) = npc.hologram_offset {
         return override_offset;
@@ -27,7 +28,7 @@ pub fn effective_height_offset(npc: &NpcData, default_height_offset: f64) -> f64
         "sleeping" | "sleep" => -1.50,
         _ => 0.0,
     };
-    default_height_offset + pose_delta
+    (default_height_offset + pose_delta) * npc.effective_scale()
 }
 
 /// Checks whether SimpleHolograms is currently installed and answers IPC `ping`.
@@ -127,6 +128,10 @@ mod tests {
 
         npc.pose = "sleeping".to_string();
         assert!((effective_height_offset(&npc, 2.35) - 0.85).abs() < 1e-6);
+
+        npc.pose = "standing".to_string();
+        npc.scale = Some(2.0);
+        assert!((effective_height_offset(&npc, 2.35) - 4.70).abs() < 1e-6);
 
         npc.hologram_offset = Some(3.0);
         assert!((effective_height_offset(&npc, 2.35) - 3.0).abs() < 1e-6);
