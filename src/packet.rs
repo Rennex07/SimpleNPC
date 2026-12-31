@@ -173,6 +173,18 @@ pub fn encode_mannequin_metadata(
     out
 }
 
+/// Sends pre-encoded mannequin metadata to a single Java player.
+pub async fn send_encoded_mannequin_metadata(player: &Player, entity_id: i32, metadata: Vec<u8>) {
+    let Some(java) = player.as_java() else {
+        return;
+    };
+    let packet = ClientboundPacket::CSetEntityMetadata(CSetEntityMetadata {
+        entity_id,
+        metadata,
+    });
+    java.send_packet(packet).await;
+}
+
 /// Sends mannequin metadata to a single Java player.
 pub async fn send_mannequin_metadata(
     player: &Player,
@@ -183,16 +195,12 @@ pub async fn send_mannequin_metadata(
     immovable: bool,
     hide_description: bool,
 ) {
-    let Some(java) = player.as_java() else {
+    if player.as_java().is_none() {
         return;
-    };
+    }
     let metadata =
         encode_mannequin_metadata(skin, skin_layers, left_hand, immovable, hide_description);
-    let packet = ClientboundPacket::CSetEntityMetadata(CSetEntityMetadata {
-        entity_id,
-        metadata,
-    });
-    java.send_packet(packet).await;
+    send_encoded_mannequin_metadata(player, entity_id, metadata).await;
 }
 
 /// Sends a `minecraft:scale` entity attribute update (`CUpdateAttributes`) to a Java player.

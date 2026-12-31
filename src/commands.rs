@@ -1852,7 +1852,6 @@ async fn cmd_create(
         s.select_npc(key, &npc.id);
         s.dirty = true;
     });
-    runtime::save_npcs_to_disk();
     ok(
         sender,
         &format!(
@@ -1891,7 +1890,6 @@ async fn cmd_delete(
         return Ok(0);
     };
     runtime::despawn_npc(server, &npc.id).await;
-    runtime::save_npcs_to_disk();
     ok(sender, &format!("Deleted NPC '&e{}&f'.", npc.id));
     Ok(0)
 }
@@ -1955,7 +1953,6 @@ async fn cmd_edit_move_here(
         err(sender, &error);
         return Ok(0);
     }
-    runtime::save_npcs_to_disk();
     ok(
         sender,
         &format!("Moved NPC '&e{}&f' to your location.", npc.id),
@@ -1992,7 +1989,6 @@ async fn cmd_edit_type(
         err(sender, &error);
         return Ok(0);
     }
-    runtime::save_npcs_to_disk();
     ok(
         sender,
         &format!("Changed type of '&e{}&f' to &e{normalized}&f.", npc.id),
@@ -2015,7 +2011,6 @@ async fn cmd_edit_scale_default(
         return Ok(0);
     };
     let _ = runtime::sync_npc(server, &npc).await;
-    runtime::save_npcs_to_disk();
     ok(
         sender,
         &format!("Reset entity scale of '&e{}&f' to default (1.0x).", npc.id),
@@ -2057,7 +2052,6 @@ async fn cmd_edit_scale(
         return Ok(0);
     };
     let _ = runtime::sync_npc(server, &npc).await;
-    runtime::save_npcs_to_disk();
     ok(
         sender,
         &format!(
@@ -2087,7 +2081,6 @@ async fn cmd_edit_rename_off(
         return Ok(0);
     };
     let _ = runtime::sync_npc(server, &npc).await;
-    runtime::save_npcs_to_disk();
     ok(sender, &format!("Hid display name for '&e{}&f'.", npc.id));
     Ok(0)
 }
@@ -2122,7 +2115,6 @@ async fn cmd_edit_rename(
         return Ok(0);
     };
     let _ = runtime::sync_npc(server, &npc).await;
-    runtime::save_npcs_to_disk();
     ok(sender, &format!("Updated name for '&e{}&f'.", npc.id));
     Ok(0)
 }
@@ -2313,8 +2305,10 @@ async fn lookup_skin_cached(username: &str) -> Result<SkinData, String> {
         return Ok(cached);
     }
     let skin = http::fetch_skin_by_username(username).await?;
-    runtime::with_state(|s| s.skin_cache.insert(key, skin.clone()));
-    runtime::save_skin_cache();
+    runtime::with_state(|s| {
+        s.skin_cache.insert(key, skin.clone());
+        s.skin_cache_dirty = true;
+    });
     Ok(skin)
 }
 
@@ -2359,7 +2353,6 @@ async fn cmd_edit_look(
         return Ok(0);
     };
     let _ = runtime::sync_npc(server, &npc).await;
-    runtime::save_npcs_to_disk();
     ok(
         sender,
         &format!(
@@ -2398,7 +2391,6 @@ async fn cmd_edit_pose(
         return Ok(0);
     };
     let _ = runtime::sync_npc(server, &npc).await;
-    runtime::save_npcs_to_disk();
     ok(
         sender,
         &format!("Set pose of '&e{}&f' to {}.", npc.id, npc.pose),
@@ -2432,7 +2424,6 @@ async fn cmd_edit_glow_toggle(
         return Ok(0);
     };
     let _ = runtime::sync_npc(server, &npc).await;
-    runtime::save_npcs_to_disk();
     ok(
         sender,
         &format!(
@@ -2487,7 +2478,6 @@ async fn cmd_edit_glow(
         return Ok(0);
     };
     let _ = runtime::sync_npc(server, &npc).await;
-    runtime::save_npcs_to_disk();
     ok(sender, &format!("NPC '&e{}&f' glow: ON ({arg}).", npc.id));
     Ok(0)
 }
@@ -2531,7 +2521,6 @@ async fn cmd_edit_push(
     }) else {
         return Ok(0);
     };
-    runtime::save_npcs_to_disk();
     if npc.push_back {
         let strength = npc.push_strength.unwrap_or(DEFAULT_PUSH_STRENGTH);
         ok(
@@ -2616,7 +2605,6 @@ async fn cmd_edit_equip_clear_all(
         return Ok(0);
     };
     let _ = runtime::sync_npc(server, &npc).await;
-    runtime::save_npcs_to_disk();
     ok(sender, &format!("Cleared equipment on '&e{}&f'.", npc.id));
     Ok(0)
 }
@@ -2654,7 +2642,6 @@ async fn cmd_edit_equip_slot(
         return Ok(0);
     };
     let _ = runtime::sync_npc(server, &npc).await;
-    runtime::save_npcs_to_disk();
     if cleared {
         ok(
             sender,
@@ -3010,7 +2997,6 @@ async fn cmd_edit_action_clear(
     let Some(npc) = update_npc(&selected.id, |npc| npc.actions.clear()) else {
         return Ok(0);
     };
-    runtime::save_npcs_to_disk();
     ok(sender, &format!("Cleared actions on '&e{}&f'.", npc.id));
     Ok(0)
 }
@@ -3038,7 +3024,6 @@ async fn cmd_edit_action_remove(
         s.npcs.insert(State::key(&npc.id), npc.clone());
         s.dirty = true;
     });
-    runtime::save_npcs_to_disk();
     ok(
         sender,
         &format!(
@@ -3132,7 +3117,6 @@ async fn cmd_edit_action_add(
     }) else {
         return Ok(0);
     };
-    runtime::save_npcs_to_disk();
     ok(
         sender,
         &format!(
@@ -3157,7 +3141,6 @@ async fn cmd_edit_permission_clear(
     if update_npc(&selected.id, |npc| npc.permission = None).is_none() {
         return Ok(0);
     }
-    runtime::save_npcs_to_disk();
     ok(
         sender,
         &format!("Cleared permission gate for '&e{}&f'.", selected.id),
@@ -3186,7 +3169,6 @@ async fn cmd_edit_permission(
     if update_npc(&selected.id, |npc| npc.permission = Some(node.clone())).is_none() {
         return Ok(0);
     }
-    runtime::save_npcs_to_disk();
     ok(
         sender,
         &format!(
@@ -3210,7 +3192,6 @@ async fn cmd_edit_cooldown_default(
     if update_npc(&selected.id, |npc| npc.click_cooldown_ms = None).is_none() {
         return Ok(0);
     }
-    runtime::save_npcs_to_disk();
     ok(
         sender,
         &format!("Reset click cooldown for '&e{}&f' to default.", selected.id),
@@ -3246,7 +3227,6 @@ async fn cmd_edit_cooldown(
     if update_npc(&selected.id, |npc| npc.click_cooldown_ms = Some(ms)).is_none() {
         return Ok(0);
     }
-    runtime::save_npcs_to_disk();
     ok(
         sender,
         &format!("Set click cooldown for '&e{}&f' to {ms}ms.", selected.id),
@@ -3272,6 +3252,7 @@ async fn cmd_reload(
             );
         }
     }
+    runtime::flush_dirty_saves();
     if !runtime::load_all(server, false).await {
         err(
             sender,
@@ -3295,7 +3276,6 @@ async fn save_and_sync_npc(server: &Server, npc: &NpcData) {
         s.dirty = true;
     });
     let _ = runtime::sync_npc(server, npc).await;
-    runtime::save_npcs_to_disk();
 }
 
 fn update_npc(id: &str, f: impl FnOnce(&mut NpcData)) -> Option<NpcData> {

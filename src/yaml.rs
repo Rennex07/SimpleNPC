@@ -1,8 +1,6 @@
 //! YAML subset for plugin files: nested maps, scalar sequences, comments and null.
 //! Scalars remain text until interpreted by the consumer.
 
-use std::fmt::Write as _;
-
 /// A parsed YAML node.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -63,7 +61,7 @@ impl Value {
 /// Returns `Err` on input this subset cannot represent, so a malformed file is
 /// reported rather than silently half-read.
 pub fn parse(input: &str) -> Result<Value, String> {
-    let mut lines: Vec<(usize, usize, String)> = Vec::new();
+    let mut lines: Vec<(usize, usize, &str)> = Vec::new();
 
     for (n, raw) in input.lines().enumerate() {
         let line = raw.strip_suffix('\r').unwrap_or(raw);
@@ -78,7 +76,7 @@ pub fn parse(input: &str) -> Result<Value, String> {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        lines.push((n + 1, indent, trimmed.to_string()));
+        lines.push((n + 1, indent, trimmed));
     }
 
     if lines.is_empty() {
@@ -97,7 +95,7 @@ pub fn parse(input: &str) -> Result<Value, String> {
 
 /// Parses the block starting at `start`, which is known to be at `indent`.
 fn parse_block(
-    lines: &[(usize, usize, String)],
+    lines: &[(usize, usize, &str)],
     start: usize,
     indent: usize,
 ) -> Result<(Value, usize), String> {
@@ -112,14 +110,14 @@ fn parse_block(
             && lines[i].1 == indent
             && (lines[i].2.starts_with("- ") || lines[i].2 == "-")
         {
-            let rest = lines[i].2[1..].trim().to_string();
+            let rest = lines[i].2[1..].trim();
             if rest.is_empty() {
                 // `-` on its own: the item is whatever block follows, deeper.
                 let child_indent = lines.get(i + 1).map_or(indent + 2, |l| l.1);
                 let (child, next) = parse_block(lines, i + 1, child_indent)?;
                 items.push(child);
                 i = next;
-            } else if split_key(&rest).is_some() {
+            } else if split_key(rest).is_some() {
                 // `- key: value` — an inline first key of a nested map, which
                 // this subset does not represent. `split_key` ignores colons
                 // inside single quotes, so a quoted scalar containing `: `
@@ -129,7 +127,7 @@ fn parse_block(
                     lines[i].0
                 ));
             } else {
-                items.push(Value::Scalar(unquote(&rest)?));
+                items.push(Value::Scalar(unquote(rest)?));
                 i += 1;
             }
         }
@@ -139,12 +137,12 @@ fn parse_block(
     let mut entries: Vec<(String, Value)> = Vec::new();
     let mut i = start;
     while i < lines.len() && lines[i].1 == indent {
-        let (line_no, _, text) = &lines[i];
+        let (line_no, _, text) = lines[i];
         let (key, value_text) =
             split_key(text).ok_or_else(|| format!("line {line_no}: expected `key: value`"))?;
-        let key = unquote(&key)?;
+        let key = unquote(key)?;
 
-        let value_text = strip_inline_comment(&value_text);
+        let value_text = strip_inline_comment(value_text);
         if !value_text.trim().is_empty() {
             let value = match value_text.trim() {
                 "{}" => Value::Map(Vec::new()),
@@ -184,21 +182,16 @@ fn parse_block(
 }
 
 /// Splits `key: value`, returning `None` when there is no `: ` separator.
-///
-/// Returns owned halves: the value half may need to have its leading spaces
-/// trimmed, and borrowing a freshly built `String` would not outlive the call.
-fn split_key(text: &str) -> Option<(String, String)> {
+fn split_key(text: &str) -> Option<(&str, &str)> {
     let mut in_single = false;
-    let chars: Vec<char> = text.chars().collect();
-    for (i, ch) in chars.iter().enumerate() {
+    for (i, ch) in text.char_indices() {
         match ch {
             '\'' => in_single = !in_single,
             ':' if !in_single => {
-                let rest: String = chars[i + 1..].iter().collect();
+                let rest = &text[i + 1..];
                 // A `:` only separates a key when followed by a space or EOL.
                 if rest.is_empty() || rest.starts_with(' ') {
-                    let key: String = chars[..i].iter().collect();
-                    return Some((key, rest.trim_start().to_string()));
+                    return Some((&text[..i], rest.trim_start()));
                 }
             }
             _ => {}
@@ -213,19 +206,24 @@ fn split_key(text: &str) -> Option<(String, String)> {
 /// whitespace, per the YAML spec. That rule is what turns an unquoted
 /// `#c8ff5555` background into a null on the way back in — see the note on
 /// [`Value::is_null`].
-fn strip_inline_comment(value: &str) -> String {
-    let chars: Vec<char> = value.chars().collect();
+fn strip_inline_comment(value: &str) -> &str {
     let mut in_single = false;
-    for (i, ch) in chars.iter().enumerate() {
+    let mut prev_ws = true;
+    for (i, ch) in value.char_indices() {
         match ch {
-            '\'' => in_single = !in_single,
-            '#' if !in_single && (i == 0 || chars[i - 1].is_whitespace()) => {
-                return chars[..i].iter().collect();
+            '\'' => {
+                in_single = !in_single;
+                prev_ws = false;
             }
-            _ => {}
+            '#' if !in_single && prev_ws => {
+                return &value[..i];
+            }
+            _ => {
+                prev_ws = ch.is_whitespace();
+            }
         }
     }
-    value.to_string()
+    value
 }
 
 /// Removes single-quote wrapping, resolving `''` as a literal quote.
@@ -316,8 +314,26 @@ fn needs_quoting(s: &str) -> bool {
     })
 }
 
-fn quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+fn push_indent(out: &mut String, indent: usize) {
+    for _ in 0..indent {
+        out.push(' ');
+    }
+}
+
+fn push_scalar(out: &mut String, s: &str) {
+    if needs_quoting(s) {
+        out.push('\'');
+        for ch in s.chars() {
+            if ch == '\'' {
+                out.push_str("''");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('\'');
+    } else {
+        out.push_str(s);
+    }
 }
 
 /// Renders a [`Value`] as a YAML document, with no trailing newline.
@@ -328,75 +344,55 @@ pub fn emit(value: &Value) -> String {
 }
 
 fn emit_into(value: &Value, indent: usize, out: &mut String) {
-    let pad = " ".repeat(indent);
     match value {
         Value::Scalar(s) => {
-            if needs_quoting(s) {
-                let _ = write!(out, "{pad}{}", quote(s));
-            } else {
-                let _ = write!(out, "{pad}{s}");
-            }
+            push_indent(out, indent);
+            push_scalar(out, s);
         }
         Value::List(items) => {
-            for item in items {
-                let _ = write!(out, "{pad}- ");
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push('\n');
+                }
+                push_indent(out, indent);
+                out.push_str("- ");
                 match item {
-                    Value::Scalar(s) => {
-                        if needs_quoting(s) {
-                            let _ = write!(out, "{}", quote(s));
-                        } else {
-                            let _ = write!(out, "{s}");
-                        }
-                    }
+                    Value::Scalar(s) => push_scalar(out, s),
                     other => {
                         out.push('\n');
                         emit_into(other, indent + 2, out);
                     }
                 }
-                out.push('\n');
             }
-            out.pop();
         }
         Value::Map(entries) => {
-            for (key, child) in entries {
-                let key_text = if needs_quoting(key) {
-                    quote(key)
-                } else {
-                    key.clone()
-                };
+            for (idx, (key, child)) in entries.iter().enumerate() {
+                if idx > 0 {
+                    out.push('\n');
+                }
+                push_indent(out, indent);
+                push_scalar(out, key);
                 match child {
                     Value::Scalar(s) => {
-                        let rendered = if needs_quoting(s) {
-                            quote(s)
-                        } else {
-                            s.clone()
-                        };
-                        let _ = write!(out, "{pad}{key_text}: {rendered}");
+                        out.push_str(": ");
+                        push_scalar(out, s);
                     }
                     Value::List(items) if items.is_empty() => {
-                        let _ = write!(out, "{pad}{key_text}:");
+                        out.push(':');
                     }
                     Value::List(_) => {
-                        let _ = write!(out, "{pad}{key_text}:");
-                        out.push('\n');
-                        let mut nested = String::new();
-                        emit_into(child, indent, &mut nested);
-                        out.push_str(&nested);
+                        out.push_str(":\n");
+                        emit_into(child, indent, out);
                     }
                     Value::Map(inner) if inner.is_empty() => {
-                        let _ = write!(out, "{pad}{key_text}: {{}}");
+                        out.push_str(": {}");
                     }
                     Value::Map(_) => {
-                        let _ = write!(out, "{pad}{key_text}:");
-                        out.push('\n');
-                        let mut nested = String::new();
-                        emit_into(child, indent + 2, &mut nested);
-                        out.push_str(&nested);
+                        out.push_str(":\n");
+                        emit_into(child, indent + 2, out);
                     }
                 }
-                out.push('\n');
             }
-            out.pop();
         }
     }
 }
@@ -544,5 +540,33 @@ holograms:
     #[test]
     fn rejects_tab_indentation() {
         assert!(parse("a:\n\tb: 1\n").is_err());
+    }
+
+    #[test]
+    fn round_trips_nested_unicode_quotes_and_colons() {
+        let src = "\
+npcs:
+  café:
+    name: 'O''Brien: \"Guide\" #1'
+    lines:
+    - 'hello: world'
+    - 'it''s ★ fine'
+    empty_map: {}
+    empty_list:
+    skin:
+      value: abc123 # inline comment
+";
+        let parsed = parse(src).unwrap();
+        let emitted = emit(&parsed);
+        let reparsed = parse(&emitted).unwrap();
+        assert_eq!(parsed, reparsed);
+        assert_eq!(
+            get(&reparsed, "npcs.café.name").as_str(),
+            Some("O'Brien: \"Guide\" #1")
+        );
+        assert_eq!(
+            get(&reparsed, "npcs.café.skin.value").as_str(),
+            Some("abc123")
+        );
     }
 }

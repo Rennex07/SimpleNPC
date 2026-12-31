@@ -15,7 +15,7 @@ use std::sync::Mutex;
 
 use pumpkin_plugin_api::events::{
     EntityMountEvent, EventPriority, InventoryClickEvent, InventoryCloseEvent,
-    PlayerInteractEntityEvent, PlayerJoinEvent, VehicleEnterEvent,
+    PlayerInteractEntityEvent, PlayerJoinEvent, PlayerLeaveEvent, VehicleEnterEvent,
 };
 use pumpkin_plugin_api::events_wit::EntityInteractionAction;
 use pumpkin_plugin_api::permission::{Permission, PermissionDefault, PermissionLevel};
@@ -71,6 +71,11 @@ impl Plugin for SimpleNpcPlugin {
             EventPriority::Normal,
             false,
         );
+        context.register_event_handler::<PlayerLeaveEvent, _>(
+            LeaveHandler,
+            EventPriority::Normal,
+            false,
+        );
         context.register_event_handler::<InventoryClickEvent, _>(
             EquipClickHandler,
             EventPriority::Normal,
@@ -117,9 +122,7 @@ impl Plugin for SimpleNpcPlugin {
         if let Some(task) = LOOK_TASK.lock().unwrap_or_else(|e| e.into_inner()).take() {
             pumpkin_plugin_api::scheduler::cancel_task(task);
         }
-        if runtime::with_state(|s| s.dirty) {
-            runtime::save_npcs_to_disk();
-        }
+        runtime::flush_dirty_saves();
         runtime::despawn_all(&context.get_server());
         tracing::info!("SimpleNPC disabled");
         Ok(())
@@ -147,6 +150,16 @@ impl EventHandler<PlayerJoinEvent> for JoinHandler {
     async fn handle(&self, server: Server, event: EventRef<'_, PlayerJoinEvent>) {
         let Ok(ev) = event.get() else { return };
         runtime::sync_all_to_player(&server, &ev.player).await;
+    }
+}
+
+struct LeaveHandler;
+
+impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
+    async fn handle(&self, _server: Server, event: EventRef<'_, PlayerLeaveEvent>) {
+        let Ok(ev) = event.get() else { return };
+        let uuid = runtime::uuid_key(&ev.player.get_id());
+        runtime::prune_player(&uuid);
     }
 }
 

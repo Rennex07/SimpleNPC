@@ -386,9 +386,67 @@ pub fn to_json_value(input: &str) -> serde_json::Value {
     serde_json::json!({ "text": "", "extra": extra })
 }
 
+fn push_json_escaped(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Streams styled spans directly into a Minecraft JSON text component string.
+pub fn to_json_string(input: &str) -> String {
+    use std::fmt::Write as _;
+
+    let spans = parse_spans(input);
+    let mut out = String::with_capacity(input.len() + 32);
+    out.push_str("{\"text\":\"\",\"extra\":[");
+    for (idx, span) in spans.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"text\":");
+        push_json_escaped(&mut out, &span.text);
+        if let Some((r, g, b)) = span.color {
+            let _ = write!(out, ",\"color\":\"#{r:02x}{g:02x}{b:02x}\"");
+        }
+        if span.bold {
+            out.push_str(",\"bold\":true");
+        }
+        if span.italic {
+            out.push_str(",\"italic\":true");
+        }
+        if span.underlined {
+            out.push_str(",\"underlined\":true");
+        }
+        if span.strikethrough {
+            out.push_str(",\"strikethrough\":true");
+        }
+        if span.obfuscated {
+            out.push_str(",\"obfuscated\":true");
+        }
+        out.push('}');
+    }
+    out.push_str("]}");
+    out
+}
+
 /// Converts a formatted string (legacy codes, hex, gradients, style tags) into a [`TextComponent`].
 pub fn format(input: &str) -> TextComponent {
-    let json = to_json_value(input).to_string();
+    let json = to_json_string(input);
     TextComponent::from_json(&json).unwrap_or_else(|_| TextComponent::text(input))
 }
 
@@ -489,5 +547,26 @@ mod tests {
         assert!(spans[0].bold);
         assert_eq!(spans[1].text, " Plain");
         assert!(!spans[1].bold);
+    }
+
+    #[test]
+    fn streaming_json_matches_value_ast() {
+        let samples = [
+            "",
+            "Plain text",
+            "&aHello &#ff0088&lWorld",
+            "<gradient:#000000:#ffffff>ABC</gradient>",
+            "<gold><bold><italic><underlined><strikethrough><obfuscated>All</obfuscated></strikethrough></underlined></italic></bold></gold>",
+            "Quotes \"here\" and \\backslash\\ and \n\r\t\u{08}\u{0c}\u{01} ctrl",
+            "&cUnicode: café 🚀 ★",
+        ];
+        for sample in samples {
+            let expected = to_json_value(sample);
+            let streamed = to_json_string(sample);
+            let parsed: serde_json::Value = serde_json::from_str(&streamed).unwrap_or_else(|e| {
+                panic!("invalid JSON for {sample:?}: {e}\n{streamed}");
+            });
+            assert_eq!(parsed, expected, "mismatch for {sample:?}");
+        }
     }
 }

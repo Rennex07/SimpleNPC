@@ -11,7 +11,7 @@ use crate::data::{
     ActionKind, DEFAULT_PUSH_STRENGTH, EquipSlot, EquippedItem, Location, NpcData, SkinData,
 };
 use crate::{hologram, packet, store, text};
-use pumpkin_plugin_api::common::Hand;
+use pumpkin_plugin_api::common::{Hand, NamedColor};
 use pumpkin_plugin_api::inventory_wit::Inventory;
 use pumpkin_plugin_api::permission::PermissionLevel;
 use pumpkin_plugin_api::scoreboard::{CollisionRule, NametagVisibility};
@@ -30,6 +30,10 @@ pub const PUSH_RADIUS_XZ: f64 = 0.85;
 pub const PUSH_MAX_DY: f64 = 2.2;
 /// Upward velocity component added when pushing a player back.
 pub const PUSH_VELOCITY_Y: f64 = 0.12;
+/// Minimum distance (in blocks) within which players receive NPC rotation packets.
+pub const ROTATION_BROADCAST_MIN_DIST: f64 = 64.0;
+/// Interval in ticks between coalesced background saves of dirty YAML files (~5s at 20 TPS).
+pub const SAVE_FLUSH_INTERVAL_TICKS: u64 = 100;
 
 /// Returns `true` if `current` has drifted more than [`POSITION_DRIFT_LIMIT`] blocks
 /// from `anchor` on any axis (X, Y, or Z).
@@ -127,7 +131,7 @@ pub fn reconcile_decision(
     }
 }
 
-fn uuid_key(id: &Uuid) -> String {
+pub fn uuid_key(id: &Uuid) -> String {
     format!("{:016x}{:016x}", id.high, id.low)
 }
 
@@ -156,20 +160,24 @@ pub struct State {
     pub team_entries: BTreeMap<String, String>,
     /// Cached Mojang skin lookups keyed by lowercased username.
     pub skin_cache: BTreeMap<String, SkinData>,
-    /// Tracks which (player_uuid, npc_key) already received the current entity_id's mannequin metadata.
-    pub sent_metadata: BTreeMap<(String, String), i32>,
+    /// Tracks which player_uuid -> npc_key already received the current entity_id's mannequin metadata.
+    pub sent_metadata: BTreeMap<String, BTreeMap<String, i32>>,
     /// Remaining ticks to wait before sending mannequin metadata for a newly spawned NPC.
     pub metadata_due_tick: BTreeMap<String, u64>,
-    /// Per-(player_uuid, npc_key) last interaction time in milliseconds.
-    pub cooldowns: BTreeMap<(String, String), u128>,
+    /// Per-player_uuid -> npc_key last interaction time in milliseconds.
+    pub cooldowns: BTreeMap<String, BTreeMap<String, u128>>,
     /// Active equipment GUIs keyed by player UUID string -> (npc_key, backing inventory).
     pub open_equip_guis: BTreeMap<String, (String, Inventory)>,
     /// Currently selected NPC key per sender (player UUID string or `"console"`).
     pub selected_npcs: BTreeMap<String, String>,
+    /// Cached parsed glow gradients keyed by the raw `glow_color` specification.
+    pub glow_gradient_cache: BTreeMap<String, Option<Vec<NamedColor>>>,
     pub save_blocked: bool,
     pub dirty: bool,
+    pub skin_cache_dirty: bool,
     pub has_holograms: bool,
     pub ticks_since_reconcile: u64,
+    pub ticks_since_save: u64,
     pub glow_tick_acc: u64,
     pub glow_step: usize,
     pub rng_state: u64,
@@ -193,13 +201,60 @@ impl State {
             cooldowns: BTreeMap::new(),
             open_equip_guis: BTreeMap::new(),
             selected_npcs: BTreeMap::new(),
+            glow_gradient_cache: BTreeMap::new(),
             save_blocked: false,
             dirty: false,
+            skin_cache_dirty: false,
             has_holograms: false,
             ticks_since_reconcile: 0,
+            ticks_since_save: 0,
             glow_tick_acc: 0,
             glow_step: 0,
             rng_state: seed.max(1),
+        }
+    }
+
+    pub fn prune_player(&mut self, player_uuid: &str) {
+        self.sent_metadata.remove(player_uuid);
+        self.cooldowns.remove(player_uuid);
+        self.selected_npcs.remove(player_uuid);
+        self.open_equip_guis.remove(player_uuid);
+    }
+
+    pub fn remove_npc_metadata_cache(&mut self, npc_key: &str) {
+        for map in self.sent_metadata.values_mut() {
+            map.remove(npc_key);
+        }
+    }
+
+    pub fn remove_npc_cooldowns(&mut self, npc_key: &str) {
+        for map in self.cooldowns.values_mut() {
+            map.remove(npc_key);
+        }
+    }
+
+    pub fn cached_glow_gradient(&mut self, spec: &str) -> Option<&[NamedColor]> {
+        if !self.glow_gradient_cache.contains_key(spec) {
+            let parsed = crate::data::parse_glow_gradient(spec);
+            self.glow_gradient_cache.insert(spec.to_string(), parsed);
+        }
+        self.glow_gradient_cache
+            .get(spec)
+            .and_then(Option::as_deref)
+    }
+
+    /// Returns `(flush_npcs, flush_skins)` when debounced dirty saves are due to flush.
+    pub fn should_flush_dirty(&mut self, tick_step: u64) -> (bool, bool) {
+        if !self.dirty && !self.skin_cache_dirty {
+            self.ticks_since_save = 0;
+            return (false, false);
+        }
+        self.ticks_since_save += tick_step;
+        if self.ticks_since_save >= SAVE_FLUSH_INTERVAL_TICKS {
+            self.ticks_since_save = 0;
+            (self.dirty, self.skin_cache_dirty)
+        } else {
+            (false, false)
         }
     }
 
@@ -319,6 +374,11 @@ pub fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
     f(&mut guard)
 }
 
+/// Removes all per-player tracking state when a player disconnects.
+pub fn prune_player(player_uuid: &str) {
+    with_state(|s| s.prune_player(player_uuid));
+}
+
 pub fn load_config(data_folder: &Path) -> Config {
     let path = data_folder.join("config.yml");
     if !path.exists() {
@@ -352,6 +412,19 @@ pub fn try_reload_config(data_folder: &Path) -> Result<Config, String> {
     let source = std::fs::read_to_string(&path)
         .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
     Config::parse_checked(&source).map_err(|e| format!("Could not parse {}: {e}", path.display()))
+}
+
+fn resolve_world_from_list<'a>(
+    worlds: &'a [World],
+    world_name: &str,
+    dimension: Option<&str>,
+) -> Option<&'a World> {
+    match dimension {
+        Some(dim) => worlds
+            .iter()
+            .find(|w| w.get_id() == world_name && w.get_dimension() == dim),
+        None => worlds.iter().find(|w| w.get_id() == world_name),
+    }
 }
 
 pub fn resolve_world(server: &Server, loc: &Location) -> Option<World> {
@@ -483,53 +556,105 @@ pub async fn apply_entity_properties(world: &World, npc: &NpcData, entity: &Enti
     sync_glow_team(world, npc, entity);
 }
 
-/// Sends client-side NPC packets (mannequin metadata + entity scale attribute) to one player.
+/// Sends pre-encoded mannequin metadata and optional entity scale attribute to one player.
+/// Only emits `CUpdateAttributes` (`minecraft:scale`) when `scale` is explicitly configured.
+pub async fn send_encoded_npc_packets_to_player(
+    player: &Player,
+    entity_id: i32,
+    metadata: Option<Vec<u8>>,
+    scale: Option<f64>,
+) {
+    if let Some(bytes) = metadata {
+        packet::send_encoded_mannequin_metadata(player, entity_id, bytes).await;
+    }
+    if let Some(scale_val) = scale {
+        packet::send_entity_scale(player, entity_id, scale_val).await;
+    }
+}
+
+/// Sends client-side NPC packets (mannequin metadata + optional entity scale) to one player.
 pub async fn send_mannequin_packets_to_player(player: &Player, npc: &NpcData, entity_id: i32) {
-    if npc.is_mannequin() {
+    let metadata = if npc.is_mannequin() {
         // Always hide vanilla's default "NPC" subtitle so SimpleNPC owns the nameplate/hologram.
-        packet::send_mannequin_metadata(
-            player,
-            entity_id,
+        Some(packet::encode_mannequin_metadata(
             &npc.skin,
             npc.skin_layers,
             npc.left_hand,
             true,
             true,
-        )
-        .await;
-    }
-    packet::send_entity_scale(player, entity_id, npc.effective_scale()).await;
+        ))
+    } else {
+        None
+    };
+    send_encoded_npc_packets_to_player(player, entity_id, metadata, npc.scale).await;
 }
 
-/// Broadcasts mannequin metadata and entity scale packets to all online Java players in the same world.
+/// Broadcasts mannequin metadata and optional entity scale packets to all online Java players
+/// in the same world, encoding the metadata bytes once per NPC.
 pub async fn broadcast_mannequin_metadata(server: &Server, npc: &NpcData, entity_id: i32) {
-    for player in server.get_all_players() {
-        let pworld = player.get_world();
-        if pworld.get_id() == npc.location.world
-            && npc
-                .location
-                .dimension
-                .as_deref()
-                .is_none_or(|d| pworld.get_dimension() == d)
-        {
-            send_mannequin_packets_to_player(&player, npc, entity_id).await;
-        }
+    let is_mannequin = npc.is_mannequin();
+    let scale = npc.scale;
+    if !is_mannequin && scale.is_none() {
+        return;
+    }
+    let targets: Vec<Player> = server
+        .get_all_players()
+        .into_iter()
+        .filter(|player| {
+            let pworld = player.get_world();
+            pworld.get_id() == npc.location.world
+                && npc
+                    .location
+                    .dimension
+                    .as_deref()
+                    .is_none_or(|d| pworld.get_dimension() == d)
+        })
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    let mut metadata = if is_mannequin {
+        Some(packet::encode_mannequin_metadata(
+            &npc.skin,
+            npc.skin_layers,
+            npc.left_hand,
+            true,
+            true,
+        ))
+    } else {
+        None
+    };
+    let last_idx = targets.len() - 1;
+    for (idx, player) in targets.iter().enumerate() {
+        let meta = if idx == last_idx {
+            metadata.take()
+        } else {
+            metadata.clone()
+        };
+        send_encoded_npc_packets_to_player(player, entity_id, meta, scale).await;
     }
 }
 
-/// Reconciles NPCs on player join and clears cached mannequin metadata tracking for that player
-/// so the next tick re-sends skin/layer/immovable metadata after `CSpawnEntity`.
+struct SyncPacketEntry {
+    npc_key: String,
+    entity_id: i32,
+    metadata: Option<Vec<u8>>,
+    scale: Option<f64>,
+}
+
+/// Reconciles NPCs on player join, sends mannequin metadata + optional scale packets once per
+/// NPC, and records the sent entity IDs so `tick_look_at` does not immediately re-send them.
 pub async fn sync_all_to_player(server: &Server, player: &Player) {
     let puuid = uuid_key(&player.get_id());
     with_state(|s| {
-        s.sent_metadata.retain(|(p, _), _| p != &puuid);
+        s.sent_metadata.remove(&puuid);
     });
     reconcile_npcs(server).await;
 
     let pworld = player.get_world();
     let pworld_id = pworld.get_id();
     let pworld_dim = pworld.get_dimension();
-    let entries: Vec<(NpcData, i32)> = with_state(|s| {
+    let entries: Vec<SyncPacketEntry> = with_state(|s| {
         s.entities
             .iter()
             .filter_map(|(k, ent)| {
@@ -541,23 +666,71 @@ pub async fn sync_all_to_player(server: &Server, player: &Player) {
                         .as_deref()
                         .is_none_or(|d| d == pworld_dim);
                 if (npc.is_mannequin() || npc.scale.is_some()) && same_world {
-                    Some((npc.clone(), ent.get_id() as i32))
+                    let metadata = if npc.is_mannequin() {
+                        Some(packet::encode_mannequin_metadata(
+                            &npc.skin,
+                            npc.skin_layers,
+                            npc.left_hand,
+                            true,
+                            true,
+                        ))
+                    } else {
+                        None
+                    };
+                    Some(SyncPacketEntry {
+                        npc_key: k.clone(),
+                        entity_id: ent.get_id() as i32,
+                        metadata,
+                        scale: npc.scale,
+                    })
                 } else {
                     None
                 }
             })
             .collect()
     });
-    for (npc, entity_id) in entries {
-        send_mannequin_packets_to_player(player, &npc, entity_id).await;
+    if entries.is_empty() {
+        return;
     }
+    let mut sent = Vec::with_capacity(entries.len());
+    for entry in entries {
+        send_encoded_npc_packets_to_player(player, entry.entity_id, entry.metadata, entry.scale)
+            .await;
+        sent.push((entry.npc_key, entry.entity_id));
+    }
+    with_state(|s| {
+        let player_map = s.sent_metadata.entry(puuid).or_default();
+        for (npc_key, entity_id) in sent {
+            if s.entities
+                .get(&npc_key)
+                .is_some_and(|e| e.get_id() as i32 == entity_id)
+            {
+                player_map.insert(npc_key, entity_id);
+            }
+        }
+    });
+}
+
+struct ReconcileEntry {
+    key: String,
+    id: String,
+    world: String,
+    dimension: Option<String>,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    look_at_player: bool,
+    has_handle: bool,
+    alive: bool,
 }
 
 /// Ensures every configured NPC's live entity matches whether its chunk is currently loaded.
 /// Prevents dead `UnloadedToChunk` handles from causing `sweep_tagged_entities` to delete
 /// newly reloaded NPCs after a cold restart or chunk unload.
 pub async fn reconcile_npcs(server: &Server) {
-    let snapshot: Vec<(String, NpcData, bool, bool)> = with_state(|s| {
+    let snapshot: Vec<ReconcileEntry> = with_state(|s| {
         s.npcs
             .iter()
             .map(|(k, npc)| {
@@ -565,47 +738,67 @@ pub async fn reconcile_npcs(server: &Server) {
                     Some(ent) => (true, ent.is_valid() && !ent.is_dead()),
                     None => (false, false),
                 };
-                (k.clone(), npc.clone(), has_handle, alive)
+                ReconcileEntry {
+                    key: k.clone(),
+                    id: npc.id.clone(),
+                    world: npc.location.world.clone(),
+                    dimension: npc.location.dimension.clone(),
+                    x: npc.location.x,
+                    y: npc.location.y,
+                    z: npc.location.z,
+                    yaw: npc.location.yaw,
+                    pitch: npc.location.pitch,
+                    look_at_player: npc.look_at_player,
+                    has_handle,
+                    alive,
+                }
             })
             .collect()
     });
+    if snapshot.is_empty() {
+        return;
+    }
 
-    for (key, npc, has_handle, alive) in snapshot {
-        let Some(world) = resolve_world(server, &npc.location) else {
-            if has_handle {
+    let worlds = server.get_all_worlds();
+    for entry in snapshot {
+        let Some(world) =
+            resolve_world_from_list(&worlds, &entry.world, entry.dimension.as_deref())
+        else {
+            if entry.has_handle {
                 let removed = with_state(|s| {
-                    let ent = s.entities.remove(&key);
+                    let ent = s.entities.remove(&entry.key);
                     if let Some(ref e) = ent {
                         s.by_entity_id.remove(&(e.get_id() as i32));
                     }
-                    s.sent_metadata.retain(|(_, k), _| k != &key);
+                    s.remove_npc_metadata_cache(&entry.key);
                     ent
                 });
                 if let Some(ent) = removed {
                     ent.remove();
                 }
-                remove_glow_team(server, &key);
+                remove_glow_team(server, &entry.key);
             }
             continue;
         };
 
-        let (cx, cz) = chunk_coords(npc.location.x, npc.location.z);
+        let (cx, cz) = chunk_coords(entry.x, entry.z);
         let chunk_loaded = world.is_chunk_loaded(cx, cz);
-        match reconcile_decision(chunk_loaded, has_handle, alive) {
+        match reconcile_decision(chunk_loaded, entry.has_handle, entry.alive) {
             ReconcileAction::Keep => {
-                if has_handle && alive {
+                if entry.has_handle && entry.alive {
+                    let pos = (entry.x, entry.y, entry.z);
                     let drifted = with_state(|s| {
-                        let ent = s.entities.get(&key)?;
-                        if has_drifted(npc.location.position(), ent.get_position()) {
-                            let yaw = if npc.look_at_player {
+                        let ent = s.entities.get(&entry.key)?;
+                        if has_drifted(pos, ent.get_position()) {
+                            let yaw = if entry.look_at_player {
                                 ent.get_yaw()
                             } else {
-                                npc.location.yaw
+                                entry.yaw
                             };
-                            let pitch = if npc.look_at_player {
+                            let pitch = if entry.look_at_player {
                                 ent.get_pitch()
                             } else {
-                                npc.location.pitch
+                                entry.pitch
                             };
                             Some((ent.get_uuid(), yaw, pitch))
                         } else {
@@ -615,30 +808,38 @@ pub async fn reconcile_npcs(server: &Server) {
                     if let Some((uuid, yaw, pitch)) = drifted
                         && let Some(ent) = world.get_entity_by_uuid(uuid)
                     {
-                        ent.teleport_with_rotation(npc.location.position(), yaw, pitch, world)
-                            .await;
+                        let mut loc =
+                            Location::new(entry.world.clone(), pos.0, pos.1, pos.2, yaw, pitch);
+                        loc.dimension = entry.dimension.clone();
+                        if let Some(target_world) = resolve_world(server, &loc) {
+                            ent.teleport_with_rotation(pos, yaw, pitch, target_world)
+                                .await;
+                        }
                     }
                 }
             }
             ReconcileAction::DespawnUnloaded => {
                 let removed = with_state(|s| {
-                    let ent = s.entities.remove(&key);
+                    let ent = s.entities.remove(&entry.key);
                     if let Some(ref e) = ent {
                         s.by_entity_id.remove(&(e.get_id() as i32));
                     }
-                    s.sent_metadata.retain(|(_, k), _| k != &key);
+                    s.remove_npc_metadata_cache(&entry.key);
                     ent
                 });
                 if let Some(ent) = removed {
                     ent.remove();
                 }
-                remove_glow_team(server, &key);
+                remove_glow_team(server, &entry.key);
                 tracing::debug!(
                     "Deferred NPC '{}' because chunk ({cx}, {cz}) unloaded",
-                    npc.id
+                    entry.id
                 );
             }
             ReconcileAction::Respawn => {
+                let Some(npc) = with_state(|s| s.npcs.get(&entry.key).cloned()) else {
+                    continue;
+                };
                 if let Err(err) = sync_npc(server, &npc).await {
                     tracing::warn!("Could not respawn NPC '{}': {err}", npc.id);
                 } else {
@@ -667,7 +868,7 @@ pub async fn sync_npc(server: &Server, npc: &NpcData) -> Result<(), String> {
         if let Some(ref e) = ent {
             s.by_entity_id.remove(&(e.get_id() as i32));
         }
-        s.sent_metadata.retain(|(_, k), _| k != &key);
+        s.remove_npc_metadata_cache(&key);
         ent
     });
     if let Some(old) = prev {
@@ -726,7 +927,7 @@ pub async fn sync_npc(server: &Server, npc: &NpcData) -> Result<(), String> {
         s.by_entity_id.insert(entity_id, key.clone());
         s.entities.insert(key.clone(), entity);
         // Clear sent_metadata and defer re-sending so CSpawnEntity arrives first.
-        s.sent_metadata.retain(|(_, k), _| k != &key);
+        s.remove_npc_metadata_cache(&key);
         let delay = s.config.look_interval_ticks.max(2) * 2;
         s.metadata_due_tick.insert(key, delay);
     });
@@ -742,9 +943,9 @@ pub async fn despawn_npc(server: &Server, npc_id: &str) {
         if let Some(ref e) = ent {
             s.by_entity_id.remove(&(e.get_id() as i32));
         }
-        s.sent_metadata.retain(|(_, k), _| k != &key);
+        s.remove_npc_metadata_cache(&key);
         s.metadata_due_tick.remove(&key);
-        s.cooldowns.retain(|(_, k), _| k != &key);
+        s.remove_npc_cooldowns(&key);
         ent
     });
     if let Some(ent) = entity {
@@ -800,10 +1001,31 @@ pub fn save_npcs_to_disk() -> bool {
 }
 
 /// Saves `skin_cache.yml`.
-pub fn save_skin_cache() {
+pub fn save_skin_cache() -> bool {
     let (path, cache) = with_state(|s| (s.skin_cache_file(), s.skin_cache.clone()));
-    if let Err(err) = store::save_skin_cache(&path, &cache) {
-        tracing::warn!("Could not save {}: {err}", path.display());
+    match store::save_skin_cache(&path, &cache) {
+        Ok(()) => {
+            with_state(|s| s.skin_cache_dirty = false);
+            true
+        }
+        Err(err) => {
+            tracing::warn!("Could not save {}: {err}", path.display());
+            false
+        }
+    }
+}
+
+/// Synchronously flushes any dirty `npcs.yml` and `skin_cache.yml` buffers to disk.
+pub fn flush_dirty_saves() {
+    let (flush_npcs, flush_skins) = with_state(|s| {
+        s.ticks_since_save = 0;
+        (s.dirty, s.skin_cache_dirty)
+    });
+    if flush_npcs {
+        save_npcs_to_disk();
+    }
+    if flush_skins {
+        save_skin_cache();
     }
 }
 
@@ -821,6 +1043,10 @@ pub async fn load_all(server: &Server, initial: bool) -> bool {
 
     if !initial {
         despawn_all(server);
+        let swept = sweep_tagged_entities(server);
+        if swept > 0 {
+            tracing::info!("Removed {swept} stale SimpleNPC entities");
+        }
     }
 
     let holo_enabled = with_state(|s| s.config.use_simple_holograms);
@@ -832,8 +1058,10 @@ pub async fn load_all(server: &Server, initial: bool) -> bool {
 
     with_state(|s| {
         s.npcs.clear();
+        s.glow_gradient_cache.clear();
         s.save_blocked = report.save_blocked;
         s.dirty = false;
+        s.ticks_since_save = 0;
         s.has_holograms = holo_available;
         for npc in &report.npcs {
             s.npcs.insert(State::key(&npc.id), npc.clone());
@@ -868,90 +1096,161 @@ pub fn look_angles(from: (f64, f64, f64), to: (f64, f64, f64)) -> (f32, f32) {
     (yaw, pitch)
 }
 
-/// Periodic tick: reconciles NPC entities against loaded chunks, sweeps orphaned tagged
-/// entities loaded with new chunks, sends pending mannequin metadata after spawn/join,
-/// and updates `look_at_player` NPCs.
+struct LookCandidate {
+    npc_key: String,
+    entity_id: i32,
+    world: String,
+    dimension: Option<String>,
+    x: f64,
+    y: f64,
+    z: f64,
+    eye_height: f64,
+    cur_yaw: f32,
+    cur_pitch: f32,
+    look_distance: f64,
+    is_mannequin: bool,
+}
+
+struct PushCandidate {
+    world: String,
+    dimension: Option<String>,
+    pos: (f64, f64, f64),
+    strength: f64,
+}
+
+struct GlowUpdate {
+    npc_id: String,
+    npc_key: String,
+    world: String,
+    dimension: Option<String>,
+    color: NamedColor,
+}
+
+struct PendingMannequin {
+    npc_key: String,
+    entity_id: i32,
+    metadata: Option<Vec<u8>>,
+    scale: Option<f64>,
+    target_indices: Vec<usize>,
+}
+
+struct PlayerMetaSnapshot {
+    uuid: String,
+    world_id: String,
+    dimension: String,
+}
+
+struct PlayerSnapshot {
+    uuid: String,
+    world_id: String,
+    dimension: String,
+    pos: (f64, f64, f64),
+    eye_pos: (f64, f64, f64),
+}
+
+/// Periodic tick: flushes coalesced dirty saves, reconciles NPC entities against loaded chunks,
+/// updates animated glow teams, sends pending mannequin metadata after spawn/join, and updates
+/// `look_at_player` / `push_back` NPCs.
 pub async fn tick_look_at(server: &Server) {
-    let should_reconcile = with_state(|s| {
+    let (should_reconcile, flush_npcs, flush_skins, tick_step) = with_state(|s| {
         let interval = s.config.look_interval_ticks.max(1);
         s.ticks_since_reconcile += interval;
-        if s.ticks_since_reconcile >= 20 {
+        let should_reconcile = if s.ticks_since_reconcile >= 20 {
             s.ticks_since_reconcile = 0;
             true
         } else {
             false
-        }
+        };
+        let (flush_npcs, flush_skins) = s.should_flush_dirty(interval);
+        (should_reconcile, flush_npcs, flush_skins, interval)
     });
 
+    if flush_npcs {
+        save_npcs_to_disk();
+    }
+    if flush_skins {
+        save_skin_cache();
+    }
     if should_reconcile {
-        // Reconcile BEFORE sweeping so freshly loaded chunks respawn tracked NPCs and
-        // disk-loaded duplicate copies are cleaned up without ever deleting live NPCs.
         reconcile_npcs(server).await;
-        let swept = sweep_tagged_entities(server);
-        if swept > 0 {
-            tracing::info!("Removed {swept} stale SimpleNPC entity(s) from newly loaded chunks");
-        }
     }
 
-    let (default_dist, tick_step, mannequins, look_candidates, push_candidates, glow_candidates) =
-        with_state(|s| {
-            let default_dist = s.config.look_distance;
-            let tick_step = s.config.look_interval_ticks.max(1);
-            let mannequins: Vec<(NpcData, i32)> = s
-                .npcs
-                .iter()
-                .filter(|(_, npc)| npc.is_mannequin() || npc.scale.is_some())
-                .filter_map(|(k, npc)| s.entities.get(k).map(|e| (npc.clone(), e.get_id() as i32)))
-                .collect();
-            let look_candidates: Vec<(NpcData, i32, f64, f32, f32)> = s
-                .npcs
-                .iter()
-                .filter(|(_, npc)| npc.look_at_player)
-                .filter_map(|(k, npc)| {
-                    let ent = s.entities.get(k)?;
-                    Some((
-                        npc.clone(),
-                        ent.get_id() as i32,
-                        f64::from(ent.get_eye_height()) * npc.effective_scale(),
-                        ent.get_yaw(),
-                        ent.get_pitch(),
-                    ))
-                })
-                .collect();
-            let push_candidates: Vec<NpcData> = s
-                .npcs
-                .iter()
-                .filter(|(k, npc)| npc.push_back && s.entities.contains_key(*k))
-                .map(|(_, npc)| npc.clone())
-                .collect();
-            let glow_candidates: Vec<NpcData> = s
-                .npcs
-                .iter()
-                .filter(|(k, npc)| {
-                    npc.glowing
-                        && s.entities.contains_key(*k)
-                        && npc
-                            .glow_color
-                            .as_deref()
-                            .and_then(crate::data::parse_glow_gradient)
-                            .is_some()
-                })
-                .map(|(_, npc)| npc.clone())
-                .collect();
-            (
-                default_dist,
-                tick_step,
-                mannequins,
-                look_candidates,
-                push_candidates,
-                glow_candidates,
-            )
-        });
+    let (has_mannequins, has_glow_gradient, look_candidates, push_candidates) = with_state(|s| {
+        let default_dist = s.config.look_distance;
+        let mut has_mannequins = false;
+        let mut has_glow_gradient = false;
+        let mut look_candidates = Vec::new();
+        let mut push_candidates = Vec::new();
 
-    if mannequins.is_empty()
+        // Collect specs separately only when populating the glow gradient cache.
+        let mut glow_specs_to_check: Vec<String> = Vec::new();
+
+        for (k, npc) in &s.npcs {
+            let Some(ent) = s.entities.get(k) else {
+                continue;
+            };
+            if npc.is_mannequin() || npc.scale.is_some() {
+                has_mannequins = true;
+            }
+            if npc.look_at_player {
+                look_candidates.push(LookCandidate {
+                    npc_key: k.clone(),
+                    entity_id: ent.get_id() as i32,
+                    world: npc.location.world.clone(),
+                    dimension: npc.location.dimension.clone(),
+                    x: npc.location.x,
+                    y: npc.location.y,
+                    z: npc.location.z,
+                    eye_height: f64::from(ent.get_eye_height()) * npc.effective_scale(),
+                    cur_yaw: ent.get_yaw(),
+                    cur_pitch: ent.get_pitch(),
+                    look_distance: npc.look_distance.unwrap_or(default_dist),
+                    is_mannequin: npc.is_mannequin(),
+                });
+            }
+            if npc.push_back {
+                push_candidates.push(PushCandidate {
+                    world: npc.location.world.clone(),
+                    dimension: npc.location.dimension.clone(),
+                    pos: npc.location.position(),
+                    strength: npc.push_strength.unwrap_or(DEFAULT_PUSH_STRENGTH),
+                });
+            }
+            if npc.glowing
+                && !has_glow_gradient
+                && let Some(ref spec) = npc.glow_color
+            {
+                if let Some(cached) = s.glow_gradient_cache.get(spec) {
+                    if cached.is_some() {
+                        has_glow_gradient = true;
+                    }
+                } else {
+                    glow_specs_to_check.push(spec.clone());
+                }
+            }
+        }
+
+        if !has_glow_gradient {
+            for spec in glow_specs_to_check {
+                if s.cached_glow_gradient(&spec).is_some() {
+                    has_glow_gradient = true;
+                    break;
+                }
+            }
+        }
+
+        (
+            has_mannequins,
+            has_glow_gradient,
+            look_candidates,
+            push_candidates,
+        )
+    });
+
+    if !has_mannequins
+        && !has_glow_gradient
         && look_candidates.is_empty()
         && push_candidates.is_empty()
-        && glow_candidates.is_empty()
     {
         return;
     }
@@ -962,27 +1261,61 @@ pub async fn tick_look_at(server: &Server) {
     }
 
     // Advance animated gradient/rainbow glow colors every 10 ticks (~0.5s).
-    if !glow_candidates.is_empty() {
-        let next_step = with_state(|s| {
+    if has_glow_gradient {
+        let glow_updates: Vec<GlowUpdate> = with_state(|s| {
             s.glow_tick_acc += tick_step;
-            if s.glow_tick_acc >= 10 {
-                s.glow_tick_acc %= 10;
-                s.glow_step = s.glow_step.wrapping_add(1);
-                Some(s.glow_step)
-            } else {
-                None
+            if s.glow_tick_acc < 10 {
+                return Vec::new();
             }
+            s.glow_tick_acc %= 10;
+            s.glow_step = s.glow_step.wrapping_add(1);
+            let step = s.glow_step;
+
+            let specs: Vec<(String, String, String, Option<String>, String)> = s
+                .npcs
+                .iter()
+                .filter_map(|(k, npc)| {
+                    if !npc.glowing || !s.entities.contains_key(k) {
+                        return None;
+                    }
+                    let spec = npc.glow_color.as_ref()?;
+                    Some((
+                        npc.id.clone(),
+                        k.clone(),
+                        npc.location.world.clone(),
+                        npc.location.dimension.clone(),
+                        spec.clone(),
+                    ))
+                })
+                .collect();
+
+            let mut updates = Vec::new();
+            for (npc_id, npc_key, world, dimension, spec) in specs {
+                if let Some(stops) = s.cached_glow_gradient(&spec) {
+                    updates.push(GlowUpdate {
+                        npc_id,
+                        npc_key,
+                        world,
+                        dimension,
+                        color: stops[step % stops.len()],
+                    });
+                }
+            }
+            updates
         });
-        if let Some(step) = next_step {
-            for npc in &glow_candidates {
-                if let Some(world) = resolve_world(server, &npc.location) {
-                    let key = State::key(&npc.id);
-                    let team_name = team_name_for(&key);
+
+        if !glow_updates.is_empty() {
+            let worlds = server.get_all_worlds();
+            for upd in glow_updates {
+                if let Some(world) =
+                    resolve_world_from_list(&worlds, &upd.world, upd.dimension.as_deref())
+                {
+                    let team_name = team_name_for(&upd.npc_key);
                     let scoreboard = world.get_scoreboard();
                     if scoreboard.get_team(&team_name).is_some() {
                         let settings = TeamSettingsBuilder::new()
-                            .display_name(TextComponent::text(&npc.id))
-                            .color(npc.parsed_glow_color_at(step))
+                            .display_name(TextComponent::text(&upd.npc_id))
+                            .color(upd.color)
                             .collision_rule(CollisionRule::Never)
                             .nametag_visibility(NametagVisibility::Always)
                             .build();
@@ -993,84 +1326,135 @@ pub async fn tick_look_at(server: &Server) {
         }
     }
 
-    struct PlayerSnapshot {
-        uuid: String,
-        world_id: String,
-        dimension: String,
-        pos: (f64, f64, f64),
-        eye_pos: (f64, f64, f64),
-    }
-
-    // Collect player info once to avoid repeated host calls per NPC.
-    let player_info: Vec<PlayerSnapshot> = players
-        .iter()
-        .map(|p| {
-            let pos = p.get_position();
-            let world = p.get_world();
-            let eye_h = f64::from(p.as_entity().get_eye_height());
-            PlayerSnapshot {
-                uuid: uuid_key(&p.get_id()),
-                world_id: world.get_id(),
-                dimension: world.get_dimension(),
-                pos,
-                eye_pos: (pos.0, pos.1 + eye_h, pos.2),
-            }
-        })
-        .collect();
-
-    // Ensure every player in the same world has received mannequin metadata after CSpawnEntity.
-    let step = with_state(|s| s.config.look_interval_ticks.max(1));
-    for (npc, entity_id) in &mannequins {
-        let npc_key = State::key(&npc.id);
-        let ready = with_state(|s| {
-            if let Some(remaining) = s.metadata_due_tick.get_mut(&npc_key) {
-                if *remaining <= step {
-                    s.metadata_due_tick.remove(&npc_key);
-                    true
-                } else {
-                    *remaining -= step;
-                    false
+    // Advance pending mannequin metadata delays once per tick, only checking players if needed.
+    let has_ready_mannequins = if has_mannequins {
+        with_state(|s| {
+            let mut ready = false;
+            for (k, npc) in &s.npcs {
+                if (!npc.is_mannequin() && npc.scale.is_none()) || !s.entities.contains_key(k) {
+                    continue;
                 }
-            } else {
-                true
+                if let Some(remaining) = s.metadata_due_tick.get_mut(k) {
+                    if *remaining <= tick_step {
+                        s.metadata_due_tick.remove(k);
+                        ready = true;
+                    } else {
+                        *remaining -= tick_step;
+                    }
+                } else {
+                    ready = true;
+                }
             }
-        });
-        if !ready {
-            continue;
-        }
-        for (p, info) in players.iter().zip(&player_info) {
-            if info.world_id != npc.location.world
-                || npc
-                    .location
-                    .dimension
-                    .as_deref()
-                    .is_some_and(|d| d != info.dimension)
-            {
-                continue;
+            ready
+        })
+    } else {
+        false
+    };
+
+    let need_spatial_snapshot = !look_candidates.is_empty() || !push_candidates.is_empty();
+    if !has_ready_mannequins && !need_spatial_snapshot {
+        return;
+    }
+
+    // Build full spatial PlayerSnapshot only when look/push NPCs need positions.
+    // Otherwise collect just (uuid, world_id, dimension) for pending mannequin delivery.
+    let player_info: Option<Vec<PlayerSnapshot>> = if need_spatial_snapshot {
+        Some(
+            players
+                .iter()
+                .map(|p| {
+                    let pos = p.get_position();
+                    let world = p.get_world();
+                    let eye_h = f64::from(p.as_entity().get_eye_height());
+                    PlayerSnapshot {
+                        uuid: uuid_key(&p.get_id()),
+                        world_id: world.get_id(),
+                        dimension: world.get_dimension(),
+                        pos,
+                        eye_pos: (pos.0, pos.1 + eye_h, pos.2),
+                    }
+                })
+                .collect(),
+        )
+    } else {
+        None
+    };
+
+    if has_ready_mannequins {
+        let meta_players: Vec<PlayerMetaSnapshot>;
+        let pending_mannequins: Vec<PendingMannequin> = if let Some(ref info) = player_info {
+            collect_pending_mannequins(
+                info.iter()
+                    .map(|p| (p.uuid.as_str(), p.world_id.as_str(), p.dimension.as_str())),
+            )
+        } else {
+            meta_players = players
+                .iter()
+                .map(|p| {
+                    let world = p.get_world();
+                    PlayerMetaSnapshot {
+                        uuid: uuid_key(&p.get_id()),
+                        world_id: world.get_id(),
+                        dimension: world.get_dimension(),
+                    }
+                })
+                .collect();
+            collect_pending_mannequins(
+                meta_players
+                    .iter()
+                    .map(|p| (p.uuid.as_str(), p.world_id.as_str(), p.dimension.as_str())),
+            )
+        };
+
+        if !pending_mannequins.is_empty() {
+            let mut recorded: Vec<(usize, String, i32)> = Vec::new();
+            for mut pending in pending_mannequins {
+                let last_idx = pending.target_indices.len() - 1;
+                for (pos, &player_idx) in pending.target_indices.iter().enumerate() {
+                    let meta = if pos == last_idx {
+                        pending.metadata.take()
+                    } else {
+                        pending.metadata.clone()
+                    };
+                    send_encoded_npc_packets_to_player(
+                        &players[player_idx],
+                        pending.entity_id,
+                        meta,
+                        pending.scale,
+                    )
+                    .await;
+                    recorded.push((player_idx, pending.npc_key.clone(), pending.entity_id));
+                }
             }
-            let already_sent = with_state(|s| {
-                s.sent_metadata.get(&(info.uuid.clone(), npc_key.clone())) == Some(entity_id)
+            let uuids: Vec<String> = players.iter().map(|p| uuid_key(&p.get_id())).collect();
+            with_state(|s| {
+                for (player_idx, npc_key, entity_id) in recorded {
+                    if s.entities
+                        .get(&npc_key)
+                        .is_some_and(|e| e.get_id() as i32 == entity_id)
+                    {
+                        s.sent_metadata
+                            .entry(uuids[player_idx].clone())
+                            .or_default()
+                            .insert(npc_key, entity_id);
+                    }
+                }
             });
-            if !already_sent {
-                send_mannequin_packets_to_player(p, npc, *entity_id).await;
-                with_state(|s| {
-                    s.sent_metadata
-                        .insert((info.uuid.clone(), npc_key.clone()), *entity_id);
-                });
-            }
         }
     }
 
-    for (npc, entity_id, eye_height, cur_yaw, cur_pitch) in look_candidates {
-        let max_dist = npc.look_distance.unwrap_or(default_dist);
-        let max_dist_sq = max_dist * max_dist;
-        let eye = (npc.location.x, npc.location.y + eye_height, npc.location.z);
+    let Some(ref player_info) = player_info else {
+        return;
+    };
+
+    for cand in look_candidates {
+        let max_dist_sq = cand.look_distance * cand.look_distance;
+        let eye = (cand.x, cand.y + cand.eye_height, cand.z);
         let mut best: Option<(f64, (f64, f64, f64))> = None;
 
-        for info in &player_info {
-            if info.world_id != npc.location.world
-                || npc
-                    .location
+        for info in player_info {
+            if info.world_id != cand.world
+                || cand
                     .dimension
                     .as_deref()
                     .is_some_and(|d| d != info.dimension)
@@ -1090,50 +1474,105 @@ pub async fn tick_look_at(server: &Server) {
             continue;
         };
         let (yaw, pitch) = look_angles(eye, target);
-        let changed = packet::pack_angle(yaw) != packet::pack_angle(cur_yaw)
-            || packet::pack_angle(pitch) != packet::pack_angle(cur_pitch);
+        let changed = packet::pack_angle(yaw) != packet::pack_angle(cand.cur_yaw)
+            || packet::pack_angle(pitch) != packet::pack_angle(cand.cur_pitch);
         if !changed {
             continue;
         }
-        let key = State::key(&npc.id);
         with_state(|s| {
-            if let Some(ent) = s.entities.get(&key) {
+            if let Some(ent) = s.entities.get(&cand.npc_key) {
                 ent.set_rotation(yaw, pitch);
             }
         });
-        if npc.is_mannequin() {
-            for (p, info) in players.iter().zip(&player_info) {
-                if info.world_id == npc.location.world
-                    && npc
-                        .location
+        if cand.is_mannequin {
+            let broadcast_dist = cand.look_distance.max(ROTATION_BROADCAST_MIN_DIST);
+            let broadcast_dist_sq = broadcast_dist * broadcast_dist;
+            for (p, info) in players.iter().zip(player_info) {
+                if info.world_id != cand.world
+                    || cand
                         .dimension
                         .as_deref()
-                        .is_none_or(|d| d == info.dimension)
+                        .is_some_and(|d| d != info.dimension)
                 {
-                    packet::send_entity_rotation(p, entity_id, yaw, pitch).await;
+                    continue;
+                }
+                let dx = info.pos.0 - cand.x;
+                let dy = info.pos.1 - cand.y;
+                let dz = info.pos.2 - cand.z;
+                if dx * dx + dy * dy + dz * dz <= broadcast_dist_sq {
+                    packet::send_entity_rotation(p, cand.entity_id, yaw, pitch).await;
                 }
             }
         }
     }
 
-    for npc in push_candidates {
-        let strength = npc.push_strength.unwrap_or(DEFAULT_PUSH_STRENGTH);
-        let npc_pos = npc.location.position();
-        for (p, info) in players.iter().zip(&player_info) {
-            if info.world_id != npc.location.world
-                || npc
-                    .location
+    for cand in push_candidates {
+        for (p, info) in players.iter().zip(player_info) {
+            if info.world_id != cand.world
+                || cand
                     .dimension
                     .as_deref()
                     .is_some_and(|d| d != info.dimension)
             {
                 continue;
             }
-            if let Some(vel) = push_back_velocity(npc_pos, info.pos, strength) {
+            if let Some(vel) = push_back_velocity(cand.pos, info.pos, cand.strength) {
                 p.set_velocity(vel);
             }
         }
     }
+}
+
+fn collect_pending_mannequins<'a>(
+    players: impl Iterator<Item = (&'a str, &'a str, &'a str)> + Clone,
+) -> Vec<PendingMannequin> {
+    with_state(|s| {
+        let mut pending = Vec::new();
+        for (k, npc) in &s.npcs {
+            if (!npc.is_mannequin() && npc.scale.is_none()) || s.metadata_due_tick.contains_key(k) {
+                continue;
+            }
+            let Some(ent) = s.entities.get(k) else {
+                continue;
+            };
+            let entity_id = ent.get_id() as i32;
+            let mut target_indices = Vec::new();
+            for (idx, (puuid, world_id, dim)) in players.clone().enumerate() {
+                if world_id != npc.location.world
+                    || npc.location.dimension.as_deref().is_some_and(|d| d != dim)
+                {
+                    continue;
+                }
+                let already_sent =
+                    s.sent_metadata.get(puuid).and_then(|m| m.get(k.as_str())) == Some(&entity_id);
+                if !already_sent {
+                    target_indices.push(idx);
+                }
+            }
+            if target_indices.is_empty() {
+                continue;
+            }
+            let metadata = if npc.is_mannequin() {
+                Some(packet::encode_mannequin_metadata(
+                    &npc.skin,
+                    npc.skin_layers,
+                    npc.left_hand,
+                    true,
+                    true,
+                ))
+            } else {
+                None
+            };
+            pending.push(PendingMannequin {
+                npc_key: k.clone(),
+                entity_id,
+                metadata,
+                scale: npc.scale,
+                target_indices,
+            });
+        }
+        pending
+    })
 }
 
 /// Handles a player interacting with or attacking an NPC entity.
@@ -1176,13 +1615,18 @@ pub async fn handle_interaction(
     let key = State::key(&npc.id);
     let player_uuid = uuid_key(&player.get_id());
     let on_cooldown = with_state(|s| {
-        let ck = (player_uuid.clone(), key.clone());
-        if let Some(&last) = s.cooldowns.get(&ck)
+        if let Some(&last) = s
+            .cooldowns
+            .get(player_uuid.as_str())
+            .and_then(|m| m.get(key.as_str()))
             && now_ms.saturating_sub(last) < u128::from(cooldown_ms)
         {
             return true;
         }
-        s.cooldowns.insert(ck, now_ms);
+        s.cooldowns
+            .entry(player_uuid.clone())
+            .or_default()
+            .insert(key.clone(), now_ms);
         false
     });
     if on_cooldown {
@@ -1252,11 +1696,10 @@ pub async fn save_equip_gui(server: &Server, player_uuid: &str) {
         Some(npc.clone())
     });
 
-    if let Some(npc) = updated {
-        if let Err(err) = sync_npc(server, &npc).await {
-            tracing::warn!("Could not refresh NPC '{}' after equip GUI: {err}", npc.id);
-        }
-        save_npcs_to_disk();
+    if let Some(npc) = updated
+        && let Err(err) = sync_npc(server, &npc).await
+    {
+        tracing::warn!("Could not refresh NPC '{}' after equip GUI: {err}", npc.id);
     }
 }
 
@@ -1369,5 +1812,92 @@ mod tests {
         assert!(has_drifted(anchor, (5.051, 64.0, -3.0)));
         assert!(has_drifted(anchor, (5.0, 63.949, -3.0)));
         assert!(has_drifted(anchor, (5.0, 64.0, -3.051)));
+    }
+
+    #[test]
+    fn dirty_save_coalesces_until_interval() {
+        let mut state = State::new(Config::default(), PathBuf::from("."));
+        assert_eq!(state.should_flush_dirty(2), (false, false));
+
+        state.dirty = true;
+        state.skin_cache_dirty = true;
+        // Repeated edits inside the debounce window only flush once the interval elapses.
+        let mut flushes = 0;
+        for _ in 0..(SAVE_FLUSH_INTERVAL_TICKS / 2 - 1) {
+            assert_eq!(state.should_flush_dirty(2), (false, false));
+        }
+        let result = state.should_flush_dirty(2);
+        if result.0 && result.1 {
+            flushes += 1;
+        }
+        assert_eq!(flushes, 1);
+        assert_eq!(state.ticks_since_save, 0);
+
+        // Clearing flags stops future flushes.
+        state.dirty = false;
+        state.skin_cache_dirty = false;
+        assert_eq!(
+            state.should_flush_dirty(SAVE_FLUSH_INTERVAL_TICKS),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn prune_player_clears_all_player_maps() {
+        let mut state = State::new(Config::default(), PathBuf::from("."));
+        let p1 = "00000000000000010000000000000001";
+        let p2 = "00000000000000020000000000000002";
+
+        state
+            .sent_metadata
+            .entry(p1.to_string())
+            .or_default()
+            .insert("guide".to_string(), 42);
+        state
+            .sent_metadata
+            .entry(p2.to_string())
+            .or_default()
+            .insert("guide".to_string(), 42);
+        state
+            .cooldowns
+            .entry(p1.to_string())
+            .or_default()
+            .insert("guide".to_string(), 1000);
+        state
+            .cooldowns
+            .entry(p2.to_string())
+            .or_default()
+            .insert("guide".to_string(), 1000);
+        state
+            .selected_npcs
+            .insert(p1.to_string(), "guide".to_string());
+        state
+            .selected_npcs
+            .insert(p2.to_string(), "guide".to_string());
+
+        state.prune_player(p1);
+
+        assert!(!state.sent_metadata.contains_key(p1));
+        assert!(!state.cooldowns.contains_key(p1));
+        assert!(!state.selected_npcs.contains_key(p1));
+        assert!(!state.open_equip_guis.contains_key(p1));
+        assert!(state.sent_metadata.contains_key(p2));
+        assert!(state.cooldowns.contains_key(p2));
+        assert!(state.selected_npcs.contains_key(p2));
+    }
+
+    #[test]
+    fn glow_gradient_cache_reuses_parsed_entries() {
+        let mut state = State::new(Config::default(), PathBuf::from("."));
+        assert!(state.cached_glow_gradient("rainbow").is_some());
+        assert!(state.cached_glow_gradient("aqua").is_none());
+        assert!(state.glow_gradient_cache.contains_key("rainbow"));
+        assert!(state.glow_gradient_cache.contains_key("aqua"));
+        assert_eq!(
+            state
+                .cached_glow_gradient("gradient:red:gold")
+                .map(<[_]>::len),
+            Some(2)
+        );
     }
 }
