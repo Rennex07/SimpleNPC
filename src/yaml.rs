@@ -208,11 +208,28 @@ fn split_key(text: &str) -> Option<(&str, &str)> {
 /// [`Value::is_null`].
 fn strip_inline_comment(value: &str) -> &str {
     let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
     let mut prev_ws = true;
     for (i, ch) in value.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            prev_ws = false;
+            continue;
+        }
         match ch {
             '\'' => {
                 in_single = !in_single;
+                prev_ws = false;
+            }
+            '"' if !in_single => {
+                in_double = true;
                 prev_ws = false;
             }
             '#' if !in_single && prev_ws => {
@@ -226,10 +243,31 @@ fn strip_inline_comment(value: &str) -> &str {
     value
 }
 
-/// Removes single-quote wrapping, resolving `''` as a literal quote.
+/// Removes single-quote (`''` escape) or double-quote (`\"`, `\\` escapes) wrapping.
 fn unquote(raw: &str) -> Result<String, String> {
     if raw.len() >= 2 && raw.starts_with('\'') && raw.ends_with('\'') {
         Ok(raw[1..raw.len() - 1].replace("''", "'"))
+    } else if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+        let mut out = String::with_capacity(raw.len() - 2);
+        let mut chars = raw[1..raw.len() - 1].chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        Ok(out)
     } else {
         Ok(raw.to_string())
     }
@@ -540,6 +578,15 @@ holograms:
     #[test]
     fn rejects_tab_indentation() {
         assert!(parse("a:\n\tb: 1\n").is_err());
+    }
+
+    #[test]
+    fn unquotes_double_quoted_scalars_and_preserves_hash() {
+        let src = "value: \"base64==\"\nlabel: \"Guide #1\"\nescaped: \"a\\\"b\\\\c\"\n";
+        let parsed = parse(src).unwrap();
+        assert_eq!(parsed.get("value").unwrap().as_str(), Some("base64=="));
+        assert_eq!(parsed.get("label").unwrap().as_str(), Some("Guide #1"));
+        assert_eq!(parsed.get("escaped").unwrap().as_str(), Some("a\"b\\c"));
     }
 
     #[test]

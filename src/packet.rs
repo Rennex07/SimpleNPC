@@ -8,17 +8,18 @@
 //!   - 18: `DATA_IMMOVABLE` (`BOOLEAN` = 8)
 //!   - 19: `DATA_DESCRIPTION` (`OPTIONAL_COMPONENT` = 6)
 
-use crate::data::{MAX_ENTITY_SCALE, MIN_ENTITY_SCALE, SkinData};
+use crate::data::SkinData;
 use pumpkin_plugin_api::{
     Player,
     java_packets::{
-        CHeadRot, CSetEntityMetadata, CUpdateAttributes, CUpdateEntityRot, ClientboundPacket,
-        Property,
+        CHeadRot, CRemoveEntities, CSetEntityMetadata, CSetPassengers, CSpawnEntity,
+        CUpdateEntityRot, ClientboundPacket,
     },
+    uuid::Uuid,
 };
 
-/// Registry ID for `minecraft:scale` in Pumpkin `6f6321a` (`pumpkin-data/src/generated/attributes.rs`).
-const ATTR_SCALE_ID: i32 = 30;
+/// Entity type registry ID for `minecraft:text_display` in Pumpkin `6f6321a`.
+const TEXT_DISPLAY_ENTITY_TYPE_ID: i32 = 137;
 
 const DATA_PLAYER_MAIN_HAND: u8 = 15;
 const DATA_PLAYER_MODE_CUSTOMISATION: u8 = 16;
@@ -203,21 +204,73 @@ pub async fn send_mannequin_metadata(
     send_encoded_mannequin_metadata(player, entity_id, metadata).await;
 }
 
-/// Sends a `minecraft:scale` entity attribute update (`CUpdateAttributes`) to a Java player.
-pub async fn send_entity_scale(player: &Player, entity_id: i32, scale: f64) {
+/// Computes a deterministic high-positive virtual entity ID for a sitting mannequin's seat.
+pub fn seat_entity_id(npc_key: &str) -> i32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in npc_key.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    (0x4000_0000 | (hash & 0x0FFF_FFFF)) as i32
+}
+
+/// Computes a deterministic UUID for a sitting mannequin's virtual seat entity.
+pub fn seat_entity_uuid(npc_key: &str) -> Uuid {
+    let mut a: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut b: u64 = 0x9e37_79b9_7f4a_7c15;
+    for byte in b"simplenpc-seat:".iter().chain(npc_key.as_bytes()) {
+        a ^= u64::from(*byte);
+        a = a.wrapping_mul(0x0000_0100_0000_01b3);
+        b ^= u64::from(*byte).wrapping_add(a);
+        b = b.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    }
+    Uuid { high: a, low: b }
+}
+
+/// Spawns an invisible packet-only `text_display` seat and mounts `npc_entity_id` onto it so
+/// Java Edition renders the mannequin's legs bent in a seated pose.
+pub async fn send_virtual_seat(
+    player: &Player,
+    seat_id: i32,
+    seat_uuid: Uuid,
+    npc_entity_id: i32,
+    pos: (f64, f64, f64),
+    yaw_degrees: f32,
+    pitch_degrees: f32,
+) {
     let Some(java) = player.as_java() else {
         return;
     };
-    let clamped = scale.clamp(MIN_ENTITY_SCALE, MAX_ENTITY_SCALE);
-    let packet = ClientboundPacket::CUpdateAttributes(CUpdateAttributes {
-        entity_id,
-        properties: vec![Property {
-            id: ATTR_SCALE_ID,
-            value: clamped,
-            modifiers: Vec::new(),
-        }],
-    });
-    java.send_packet(packet).await;
+    let yaw = pack_angle(yaw_degrees);
+    let pitch = pack_angle(pitch_degrees);
+    java.send_packet(ClientboundPacket::CSpawnEntity(CSpawnEntity {
+        entity_id: seat_id,
+        entity_uuid: seat_uuid,
+        r_type: TEXT_DISPLAY_ENTITY_TYPE_ID,
+        position: pos,
+        velocity: "[0.0,0.0,0.0]".to_string(),
+        pitch,
+        yaw,
+        head_yaw: yaw,
+        data: 0,
+    }))
+    .await;
+    java.send_packet(ClientboundPacket::CSetPassengers(CSetPassengers {
+        entity_id: seat_id,
+        passengers: vec![npc_entity_id],
+    }))
+    .await;
+}
+
+/// Removes a previously spawned virtual seat entity from a single Java player.
+pub async fn send_remove_virtual_seat(player: &Player, seat_id: i32) {
+    let Some(java) = player.as_java() else {
+        return;
+    };
+    java.send_packet(ClientboundPacket::CRemoveEntities(CRemoveEntities {
+        entity_ids: vec![seat_id],
+    }))
+    .await;
 }
 
 /// Packs a yaw or pitch angle in degrees into Minecraft's 1/256-turn byte representation.
@@ -304,5 +357,20 @@ mod tests {
         assert_eq!(pack_angle(-90.0), 192);
         assert_eq!(pack_angle(360.0), 0);
         assert_eq!(pack_angle(f32::NAN), 0);
+    }
+
+    #[test]
+    fn virtual_seat_ids_are_positive_and_deterministic() {
+        let id_a = seat_entity_id("chair_1");
+        let id_b = seat_entity_id("chair_1");
+        let id_c = seat_entity_id("chair_2");
+        assert_eq!(id_a, id_b);
+        assert!(id_a >= 0x4000_0000);
+        assert_ne!(id_a, id_c);
+        let u1 = seat_entity_uuid("chair_1");
+        let u2 = seat_entity_uuid("chair_1");
+        let u3 = seat_entity_uuid("chair_2");
+        assert_eq!((u1.high, u1.low), (u2.high, u2.low));
+        assert_ne!((u1.high, u1.low), (u3.high, u3.low));
     }
 }

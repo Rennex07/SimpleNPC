@@ -11,13 +11,15 @@ use crate::data::{
     ActionKind, DEFAULT_PUSH_STRENGTH, EquipSlot, EquippedItem, Location, NpcData, SkinData,
 };
 use crate::{hologram, packet, store, text};
-use pumpkin_plugin_api::common::{Hand, NamedColor};
+use pumpkin_plugin_api::common::{EntityPose, Hand, NamedColor};
 use pumpkin_plugin_api::inventory_wit::Inventory;
 use pumpkin_plugin_api::permission::PermissionLevel;
 use pumpkin_plugin_api::scoreboard::{CollisionRule, NametagVisibility};
 use pumpkin_plugin_api::text::TextComponent;
 use pumpkin_plugin_api::uuid::Uuid;
-use pumpkin_plugin_api::{Entity, ItemStack, Player, Server, TeamSettingsBuilder, World};
+use pumpkin_plugin_api::{
+    Attribute, Entity, ItemStack, Player, Server, TeamSettingsBuilder, World,
+};
 
 /// Scoreboard tag on owned entities for crash-recovery cleanup.
 const MARKER_TAG: &str = "simplenpc";
@@ -148,6 +150,10 @@ fn uuid_hyphenated(id: &Uuid) -> String {
     )
 }
 
+/// Delay in ticks after player join before sending mannequin metadata and virtual seat packets
+/// so initial chunks and `CSpawnEntity` arrive on the client first.
+const JOIN_METADATA_DELAY_TICKS: u64 = 20;
+
 /// Shared mutable plugin state behind one lock (never held across `.await`).
 pub struct State {
     pub config: Config,
@@ -164,6 +170,8 @@ pub struct State {
     pub sent_metadata: BTreeMap<String, BTreeMap<String, i32>>,
     /// Remaining ticks to wait before sending mannequin metadata for a newly spawned NPC.
     pub metadata_due_tick: BTreeMap<String, u64>,
+    /// Remaining ticks to wait before sending mannequin metadata/seats to a newly joined player.
+    pub player_meta_delay: BTreeMap<String, u64>,
     /// Per-player_uuid -> npc_key last interaction time in milliseconds.
     pub cooldowns: BTreeMap<String, BTreeMap<String, u128>>,
     /// Active equipment GUIs keyed by player UUID string -> (npc_key, backing inventory).
@@ -172,6 +180,8 @@ pub struct State {
     pub selected_npcs: BTreeMap<String, String>,
     /// Cached parsed glow gradients keyed by the raw `glow_color` specification.
     pub glow_gradient_cache: BTreeMap<String, Option<Vec<NamedColor>>>,
+    /// Active virtual seat entity IDs for sitting mannequins keyed by lowercased NPC key.
+    pub active_seats: BTreeMap<String, i32>,
     pub save_blocked: bool,
     pub dirty: bool,
     pub skin_cache_dirty: bool,
@@ -198,10 +208,12 @@ impl State {
             skin_cache: BTreeMap::new(),
             sent_metadata: BTreeMap::new(),
             metadata_due_tick: BTreeMap::new(),
+            player_meta_delay: BTreeMap::new(),
             cooldowns: BTreeMap::new(),
             open_equip_guis: BTreeMap::new(),
             selected_npcs: BTreeMap::new(),
             glow_gradient_cache: BTreeMap::new(),
+            active_seats: BTreeMap::new(),
             save_blocked: false,
             dirty: false,
             skin_cache_dirty: false,
@@ -216,6 +228,7 @@ impl State {
 
     pub fn prune_player(&mut self, player_uuid: &str) {
         self.sent_metadata.remove(player_uuid);
+        self.player_meta_delay.remove(player_uuid);
         self.cooldowns.remove(player_uuid);
         self.selected_npcs.remove(player_uuid);
         self.open_equip_guis.remove(player_uuid);
@@ -544,6 +557,7 @@ pub async fn apply_entity_properties(world: &World, npc: &NpcData, entity: &Enti
     }
 
     if let Some(living) = entity.as_living() {
+        living.set_attribute_base(Attribute::Scale, npc.effective_scale());
         living.clear_equipment();
         for (slot_name, eq) in &npc.equipment {
             if let Some(slot) = EquipSlot::parse(slot_name) {
@@ -556,24 +570,61 @@ pub async fn apply_entity_properties(world: &World, npc: &NpcData, entity: &Enti
     sync_glow_team(world, npc, entity);
 }
 
-/// Sends pre-encoded mannequin metadata and optional entity scale attribute to one player.
-/// Only emits `CUpdateAttributes` (`minecraft:scale`) when `scale` is explicitly configured.
-pub async fn send_encoded_npc_packets_to_player(
+#[derive(Debug, Clone, Copy)]
+struct VirtualSeat {
+    entity_id: i32,
+    entity_uuid: Uuid,
+    pos: (f64, f64, f64),
+    yaw: f32,
+    pitch: f32,
+}
+
+fn virtual_seat_for(npc_key: &str, npc: &NpcData) -> Option<VirtualSeat> {
+    if !npc.is_mannequin() || npc.parsed_pose() != EntityPose::Sitting {
+        return None;
+    }
+    Some(VirtualSeat {
+        entity_id: packet::seat_entity_id(npc_key),
+        entity_uuid: packet::seat_entity_uuid(npc_key),
+        pos: npc.location.position(),
+        yaw: npc.location.yaw,
+        pitch: npc.location.pitch,
+    })
+}
+
+async fn broadcast_remove_seat(server: &Server, seat_id: i32) {
+    for player in server.get_all_players() {
+        packet::send_remove_virtual_seat(&player, seat_id).await;
+    }
+}
+
+/// Sends pre-encoded mannequin metadata and optional virtual seat mount packets to one player.
+async fn send_encoded_npc_packets_to_player(
     player: &Player,
     entity_id: i32,
     metadata: Option<Vec<u8>>,
-    scale: Option<f64>,
+    seat: Option<VirtualSeat>,
 ) {
     if let Some(bytes) = metadata {
         packet::send_encoded_mannequin_metadata(player, entity_id, bytes).await;
     }
-    if let Some(scale_val) = scale {
-        packet::send_entity_scale(player, entity_id, scale_val).await;
+    if let Some(s) = seat {
+        packet::send_virtual_seat(
+            player,
+            s.entity_id,
+            s.entity_uuid,
+            entity_id,
+            s.pos,
+            s.yaw,
+            s.pitch,
+        )
+        .await;
     }
 }
 
-/// Sends client-side NPC packets (mannequin metadata + optional entity scale) to one player.
+/// Sends client-side NPC packets (mannequin metadata + optional virtual seat) to one player.
 pub async fn send_mannequin_packets_to_player(player: &Player, npc: &NpcData, entity_id: i32) {
+    let key = State::key(&npc.id);
     let metadata = if npc.is_mannequin() {
         // Always hide vanilla's default "NPC" subtitle so SimpleNPC owns the nameplate/hologram.
         Some(packet::encode_mannequin_metadata(
@@ -586,15 +637,17 @@ pub async fn send_mannequin_packets_to_player(player: &Player, npc: &NpcData, en
     } else {
         None
     };
-    send_encoded_npc_packets_to_player(player, entity_id, metadata, npc.scale).await;
+    let seat = virtual_seat_for(&key, npc);
+    send_encoded_npc_packets_to_player(player, entity_id, metadata, seat).await;
 }
 
-/// Broadcasts mannequin metadata and optional entity scale packets to all online Java players
+/// Broadcasts mannequin metadata and optional virtual seat packets to all online Java players
 /// in the same world, encoding the metadata bytes once per NPC.
 pub async fn broadcast_mannequin_metadata(server: &Server, npc: &NpcData, entity_id: i32) {
+    let key = State::key(&npc.id);
     let is_mannequin = npc.is_mannequin();
-    let scale = npc.scale;
-    if !is_mannequin && scale.is_none() {
+    let seat = virtual_seat_for(&key, npc);
+    if !is_mannequin && seat.is_none() {
         return;
     }
     let targets: Vec<Player> = server
@@ -631,84 +684,20 @@ pub async fn broadcast_mannequin_metadata(server: &Server, npc: &NpcData, entity
         } else {
             metadata.clone()
         };
-        send_encoded_npc_packets_to_player(player, entity_id, meta, scale).await;
+        send_encoded_npc_packets_to_player(player, entity_id, meta, seat).await;
     }
 }
 
-struct SyncPacketEntry {
-    npc_key: String,
-    entity_id: i32,
-    metadata: Option<Vec<u8>>,
-    scale: Option<f64>,
-}
-
-/// Reconciles NPCs on player join, sends mannequin metadata + optional scale packets once per
-/// NPC, and records the sent entity IDs so `tick_look_at` does not immediately re-send them.
+/// Reconciles NPCs on player join and schedules mannequin metadata + virtual seat delivery
+/// after a short delay so initial chunks and `CSpawnEntity` arrive on the client first.
 pub async fn sync_all_to_player(server: &Server, player: &Player) {
     let puuid = uuid_key(&player.get_id());
     with_state(|s| {
         s.sent_metadata.remove(&puuid);
+        s.player_meta_delay
+            .insert(puuid.clone(), JOIN_METADATA_DELAY_TICKS);
     });
     reconcile_npcs(server).await;
-
-    let pworld = player.get_world();
-    let pworld_id = pworld.get_id();
-    let pworld_dim = pworld.get_dimension();
-    let entries: Vec<SyncPacketEntry> = with_state(|s| {
-        s.entities
-            .iter()
-            .filter_map(|(k, ent)| {
-                let npc = s.npcs.get(k)?;
-                let same_world = npc.location.world == pworld_id
-                    && npc
-                        .location
-                        .dimension
-                        .as_deref()
-                        .is_none_or(|d| d == pworld_dim);
-                if (npc.is_mannequin() || npc.scale.is_some()) && same_world {
-                    let metadata = if npc.is_mannequin() {
-                        Some(packet::encode_mannequin_metadata(
-                            &npc.skin,
-                            npc.skin_layers,
-                            npc.left_hand,
-                            true,
-                            true,
-                        ))
-                    } else {
-                        None
-                    };
-                    Some(SyncPacketEntry {
-                        npc_key: k.clone(),
-                        entity_id: ent.get_id() as i32,
-                        metadata,
-                        scale: npc.scale,
-                    })
-                } else {
-                    None
-                }
-            })
-            .collect()
-    });
-    if entries.is_empty() {
-        return;
-    }
-    let mut sent = Vec::with_capacity(entries.len());
-    for entry in entries {
-        send_encoded_npc_packets_to_player(player, entry.entity_id, entry.metadata, entry.scale)
-            .await;
-        sent.push((entry.npc_key, entry.entity_id));
-    }
-    with_state(|s| {
-        let player_map = s.sent_metadata.entry(puuid).or_default();
-        for (npc_key, entity_id) in sent {
-            if s.entities
-                .get(&npc_key)
-                .is_some_and(|e| e.get_id() as i32 == entity_id)
-            {
-                player_map.insert(npc_key, entity_id);
-            }
-        }
-    });
 }
 
 struct ReconcileEntry {
@@ -819,16 +808,20 @@ pub async fn reconcile_npcs(server: &Server) {
                 }
             }
             ReconcileAction::DespawnUnloaded => {
-                let removed = with_state(|s| {
+                let (removed, seat_id) = with_state(|s| {
                     let ent = s.entities.remove(&entry.key);
                     if let Some(ref e) = ent {
                         s.by_entity_id.remove(&(e.get_id() as i32));
                     }
                     s.remove_npc_metadata_cache(&entry.key);
-                    ent
+                    let seat_id = s.active_seats.remove(&entry.key);
+                    (ent, seat_id)
                 });
                 if let Some(ent) = removed {
                     ent.remove();
+                }
+                if let Some(sid) = seat_id {
+                    broadcast_remove_seat(server, sid).await;
                 }
                 remove_glow_team(server, &entry.key);
                 tracing::debug!(
@@ -862,17 +855,21 @@ pub async fn sync_npc(server: &Server, npc: &NpcData) -> Result<(), String> {
         return Err(format!("World '{}' is not loaded", npc.location.world));
     };
 
-    // Remove previous tracked entity if present.
-    let prev = with_state(|s| {
+    // Remove previous tracked entity and any virtual seat if present.
+    let (prev, prev_seat) = with_state(|s| {
         let ent = s.entities.remove(&key);
         if let Some(ref e) = ent {
             s.by_entity_id.remove(&(e.get_id() as i32));
         }
         s.remove_npc_metadata_cache(&key);
-        ent
+        let seat_id = s.active_seats.remove(&key);
+        (ent, seat_id)
     });
     if let Some(old) = prev {
         old.remove();
+    }
+    if let Some(sid) = prev_seat {
+        broadcast_remove_seat(server, sid).await;
     }
 
     // Optional SimpleHolograms IPC sync works even before the chunk loads.
@@ -923,9 +920,15 @@ pub async fn sync_npc(server: &Server, npc: &NpcData) -> Result<(), String> {
 
     broadcast_mannequin_metadata(server, npc, entity_id).await;
 
+    let new_seat = virtual_seat_for(&key, npc);
     with_state(|s| {
         s.by_entity_id.insert(entity_id, key.clone());
         s.entities.insert(key.clone(), entity);
+        if let Some(seat) = new_seat {
+            s.active_seats.insert(key.clone(), seat.entity_id);
+        } else {
+            s.active_seats.remove(&key);
+        }
         // Clear sent_metadata and defer re-sending so CSpawnEntity arrives first.
         s.remove_npc_metadata_cache(&key);
         let delay = s.config.look_interval_ticks.max(2) * 2;
@@ -935,10 +938,10 @@ pub async fn sync_npc(server: &Server, npc: &NpcData) -> Result<(), String> {
     Ok(())
 }
 
-/// Removes an NPC's live entity, glow team, and linked hologram.
+/// Removes an NPC's live entity, virtual seat, glow team, and linked hologram.
 pub async fn despawn_npc(server: &Server, npc_id: &str) {
     let key = State::key(npc_id);
-    let entity = with_state(|s| {
+    let (entity, seat_id) = with_state(|s| {
         let ent = s.entities.remove(&key);
         if let Some(ref e) = ent {
             s.by_entity_id.remove(&(e.get_id() as i32));
@@ -946,10 +949,14 @@ pub async fn despawn_npc(server: &Server, npc_id: &str) {
         s.remove_npc_metadata_cache(&key);
         s.metadata_due_tick.remove(&key);
         s.remove_npc_cooldowns(&key);
-        ent
+        let sid = s.active_seats.remove(&key);
+        (ent, sid)
     });
     if let Some(ent) = entity {
         ent.remove();
+    }
+    if let Some(sid) = seat_id {
+        broadcast_remove_seat(server, sid).await;
     }
     remove_glow_team(server, &key);
     if with_state(|s| s.has_holograms && s.config.use_simple_holograms) {
@@ -957,21 +964,35 @@ pub async fn despawn_npc(server: &Server, npc_id: &str) {
     }
 }
 
-/// Despawns all NPC entities and clears glow teams (used on unload/reload).
+/// Despawns all NPC entities, virtual seats, and glow teams (used on unload/reload).
 pub fn despawn_all(server: &Server) {
-    let (entities, keys): (Vec<Entity>, Vec<String>) = with_state(|s| {
+    let (entities, keys, seat_ids): (Vec<Entity>, Vec<String>, Vec<i32>) = with_state(|s| {
         s.by_entity_id.clear();
         s.sent_metadata.clear();
         s.metadata_due_tick.clear();
+        s.player_meta_delay.clear();
         let keys: Vec<String> = s.entities.keys().cloned().collect();
         let ents: Vec<Entity> = std::mem::take(&mut s.entities).into_values().collect();
-        (ents, keys)
+        let sids: Vec<i32> = std::mem::take(&mut s.active_seats).into_values().collect();
+        (ents, keys, sids)
     });
     for ent in entities {
         ent.remove();
     }
     for key in keys {
         remove_glow_team(server, &key);
+    }
+    if !seat_ids.is_empty() {
+        let players = server.get_all_players();
+        if !players.is_empty() {
+            pumpkin_plugin_api::scheduler::schedule_delayed_task(1, move |_| async move {
+                for player in players {
+                    for sid in &seat_ids {
+                        packet::send_remove_virtual_seat(&player, *sid).await;
+                    }
+                }
+            });
+        }
     }
 }
 
@@ -1130,6 +1151,7 @@ struct PendingMannequin {
     npc_key: String,
     entity_id: i32,
     metadata: Option<Vec<u8>>,
+    seat: Option<VirtualSeat>,
     scale: Option<f64>,
     target_indices: Vec<usize>,
 }
@@ -1326,9 +1348,17 @@ pub async fn tick_look_at(server: &Server) {
         }
     }
 
-    // Advance pending mannequin metadata delays once per tick, only checking players if needed.
+    // Advance per-player join delays and pending mannequin metadata delays once per tick.
     let has_ready_mannequins = if has_mannequins {
         with_state(|s| {
+            s.player_meta_delay.retain(|_, remaining| {
+                if *remaining <= tick_step {
+                    false
+                } else {
+                    *remaining -= tick_step;
+                    true
+                }
+            });
             let mut ready = false;
             for (k, npc) in &s.npcs {
                 if (!npc.is_mannequin() && npc.scale.is_none()) || !s.entities.contains_key(k) {
@@ -1409,6 +1439,15 @@ pub async fn tick_look_at(server: &Server) {
         if !pending_mannequins.is_empty() {
             let mut recorded: Vec<(usize, String, i32)> = Vec::new();
             for mut pending in pending_mannequins {
+                if let Some(scale_val) = pending.scale {
+                    with_state(|s| {
+                        if let Some(living) =
+                            s.entities.get(&pending.npc_key).and_then(|e| e.as_living())
+                        {
+                            living.set_attribute_base(Attribute::Scale, scale_val);
+                        }
+                    });
+                }
                 let last_idx = pending.target_indices.len() - 1;
                 for (pos, &player_idx) in pending.target_indices.iter().enumerate() {
                     let meta = if pos == last_idx {
@@ -1420,7 +1459,7 @@ pub async fn tick_look_at(server: &Server) {
                         &players[player_idx],
                         pending.entity_id,
                         meta,
-                        pending.scale,
+                        pending.seat,
                     )
                     .await;
                     recorded.push((player_idx, pending.npc_key.clone(), pending.entity_id));
@@ -1538,6 +1577,9 @@ fn collect_pending_mannequins<'a>(
             let entity_id = ent.get_id() as i32;
             let mut target_indices = Vec::new();
             for (idx, (puuid, world_id, dim)) in players.clone().enumerate() {
+                if s.player_meta_delay.contains_key(puuid) {
+                    continue;
+                }
                 if world_id != npc.location.world
                     || npc.location.dimension.as_deref().is_some_and(|d| d != dim)
                 {
@@ -1563,11 +1605,13 @@ fn collect_pending_mannequins<'a>(
             } else {
                 None
             };
+            let scale = npc.scale.filter(|s| (*s - 1.0).abs() > 1e-6);
             pending.push(PendingMannequin {
                 npc_key: k.clone(),
                 entity_id,
                 metadata,
-                scale: npc.scale,
+                seat: virtual_seat_for(k, npc),
+                scale,
                 target_indices,
             });
         }
